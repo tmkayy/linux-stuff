@@ -6,13 +6,25 @@ comes from one logged discharge (Dec 9-12 2026, ~37.7 h of use): full charge
 settles at ~3880 mV after unplugging, and the headset dies just below ~3470 mV.
 Percent here = share of usage time left.
 
+While charging the voltage is meaningless (it jumps to ~3965 mV within minutes),
+so the level is estimated from the last reading before plugging in plus the time
+spent charging. That needs a reading taken shortly before you plug in; without
+one it just shows ⚡.
+
 Usage: g733-battery            -> "G733 94% · ~35h left"
        g733-battery --json     -> machine-readable
        g733-battery --short    -> "94%"
 """
-import json, subprocess, sys
+import json, os, subprocess, sys, time
 
 FULL_HOURS = 37.7
+# Charge rate (% per minute), from the logged charge: ~63% in 72 min from empty.
+# Slower above 80%, as lithium batteries are.
+CHARGE_RATE, CHARGE_RATE_TOP = 0.87, 0.35
+SETTLE_MIN = 15      # voltage reads high for this long after unplugging
+STALE_MIN = 30       # last reading older than this can't seed a charging estimate
+STATE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                     "g733-battery.json")
 # (millivolts, percent) - from the logged discharge, highest first
 CURVE = [(3880, 100), (3860, 97), (3840, 94), (3820, 87), (3800, 82), (3780, 74),
          (3760, 63), (3740, 45), (3720, 34), (3700, 24), (3680, 19), (3660, 16),
@@ -27,6 +39,55 @@ def percent(mv):
         if mv >= v2:
             return round(p2 + (p1 - p2) * (mv - v2) / (v1 - v2))
     return 0
+
+
+def charged(start, minutes):
+    """Estimated percent after charging from `start` for `minutes`."""
+    p = start
+    fast = max(0.0, min(minutes, (80 - p) / CHARGE_RATE))
+    p += fast * CHARGE_RATE
+    p += (minutes - fast) * CHARGE_RATE_TOP
+    return min(100, round(p))
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(s):
+    try:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE, "w") as f:
+            json.dump(s, f)
+    except OSError:
+        pass
+
+
+def track(r):
+    """Adds a charging estimate and smooths the post-unplug voltage, using saved state."""
+    s, now = load_state(), time.time()
+    if r["state"] == "charging":
+        if s.get("charging_since") is None:
+            fresh = s.get("pct") is not None and now - s.get("t", 0) < STALE_MIN * 60
+            s.update(charging_since=now, charge_from=s["pct"] if fresh else None)
+        if s.get("charge_from") is not None:
+            r["percent"] = charged(s["charge_from"], (now - s["charging_since"]) / 60)
+            r["estimated"] = True
+            s["charge_est"] = r["percent"]
+    elif r["state"] == "on":
+        if s.get("charging_since") is not None:   # just unplugged
+            s.update(charging_since=None, settle_until=now + SETTLE_MIN * 60,
+                     settle_cap=s.get("charge_est"))
+        if now < s.get("settle_until", 0) and s.get("settle_cap") is not None:
+            r["percent"] = min(r["percent"], s["settle_cap"])
+            r["hours_left"] = round(r["percent"] * FULL_HOURS / 100, 1)
+        s.update(pct=r["percent"], t=now)
+    save_state(s)
+    return r
 
 
 def read():
@@ -50,12 +111,15 @@ def read():
 
 
 def main():
-    r = read()
+    r = track(read())
     if "--json" in sys.argv:
         print(json.dumps(r))
     elif r["state"] == "on":
         print(f"{r['percent']}%" if "--short" in sys.argv
               else f"G733 {r['percent']}% · ~{r['hours_left']:.0f}h left")
+    elif r["state"] == "charging" and "percent" in r:
+        print(f"⚡{r['percent']}%" if "--short" in sys.argv
+              else f"G733 charging ~{r['percent']}%")
     elif "--short" in sys.argv:
         print({"charging": "⚡", "off": "off", "no_device": "—"}[r["state"]])
     else:

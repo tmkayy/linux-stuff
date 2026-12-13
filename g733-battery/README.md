@@ -26,7 +26,8 @@ $ g733-battery --json
 ```
 
 States: `on`, `charging`, `off` (dongle connected, headset off), `no_device`.
-With `--short`, those print as the percentage, `⚡`, `off` and `—`.
+With `--short`, those print as the percentage, `⚡57%` (or just `⚡` when no
+estimate is possible), `off` and `—`.
 
 For a panel widget (for example KDE's Command Output widget):
 
@@ -36,9 +37,14 @@ echo "🔋$(~/.local/bin/g733-battery --short)"
 
 ## Notes
 
-- **While charging** the voltage reads high, so it just reports `charging`.
-- **Right after unplugging** the voltage takes ~10 minutes to settle; until then
-  it shows 100%.
+- **While charging** the voltage is meaningless (it jumps to ~3965 mV within
+  minutes), so the level is **estimated** from the last reading before you plugged
+  in plus the time spent charging (`⚡57%`, `G733 charging ~57%`). This needs a
+  reading from the 30 minutes before plugging in, so run it regularly (a panel
+  widget does that). Without one it shows just `⚡`. The last reading is kept in
+  `~/.cache/g733-battery.json`.
+- **Right after unplugging** the voltage takes ~15 minutes to settle and reads
+  high; during that time it shows at most the charging estimate.
 - The curve was measured on **one headset**. Batteries age and vary, so yours may
   differ by a few percent. The low end is the least certain: the exact voltage
   where the headset shuts off (~3.45 V) is estimated.
