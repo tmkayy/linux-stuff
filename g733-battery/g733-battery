@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Calibrated battery level for a Logitech G733, from HeadsetControl's voltage.
+
+HeadsetControl's own percentage tops out around 65% on this headset. This table
+comes from one logged discharge (Dec 9-12 2026, ~37.7 h of use): full charge
+settles at ~3880 mV after unplugging, and the headset dies just below ~3470 mV.
+Percent here = share of usage time left.
+
+Usage: g733-battery            -> "G733 94% · ~35h left"
+       g733-battery --json     -> machine-readable
+       g733-battery --short    -> "94%"
+"""
+import json, subprocess, sys
+
+FULL_HOURS = 37.7
+# (millivolts, percent) - from the logged discharge, highest first
+CURVE = [(3880, 100), (3860, 97), (3840, 94), (3820, 87), (3800, 82), (3780, 74),
+         (3760, 63), (3740, 45), (3720, 34), (3700, 24), (3680, 19), (3660, 16),
+         (3640, 13), (3620, 10), (3600, 9), (3580, 7), (3560, 5), (3540, 4),
+         (3520, 3), (3500, 2), (3480, 1), (3450, 0)]
+
+
+def percent(mv):
+    if mv >= CURVE[0][0]:
+        return 100
+    for (v1, p1), (v2, p2) in zip(CURVE, CURVE[1:]):
+        if mv >= v2:
+            return round(p2 + (p1 - p2) * (mv - v2) / (v1 - v2))
+    return 0
+
+
+def read():
+    try:
+        out = subprocess.run(["headsetcontrol", "-o", "json"], capture_output=True,
+                             text=True, timeout=10).stdout
+        dev = (json.loads(out).get("devices") or [None])[0]
+    except Exception:
+        dev = None
+    if not dev:
+        return {"state": "no_device"}
+    bat = dev.get("battery") or {}
+    status, mv = bat.get("status", ""), bat.get("voltage_mv")
+    if status == "BATTERY_CHARGING":
+        return {"state": "charging", "voltage_mv": mv}
+    if status != "BATTERY_AVAILABLE" or not mv:
+        return {"state": "off"}
+    p = percent(mv)
+    return {"state": "on", "percent": p, "hours_left": round(p * FULL_HOURS / 100, 1),
+            "voltage_mv": mv}
+
+
+def main():
+    r = read()
+    if "--json" in sys.argv:
+        print(json.dumps(r))
+    elif r["state"] == "on":
+        print(f"{r['percent']}%" if "--short" in sys.argv
+              else f"G733 {r['percent']}% · ~{r['hours_left']:.0f}h left")
+    elif "--short" in sys.argv:
+        print({"charging": "⚡", "off": "off", "no_device": "—"}[r["state"]])
+    else:
+        print({"charging": "G733 charging", "off": "G733 off",
+               "no_device": "G733 not connected"}[r["state"]])
+
+
+if __name__ == "__main__":
+    main()

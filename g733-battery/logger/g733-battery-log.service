@@ -1,0 +1,6 @@
+[Unit]
+Description=Log Logitech G733 battery voltage
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/g733-battery-log

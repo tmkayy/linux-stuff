@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Appends one G733 battery reading to a CSV. Run by g733-battery-log.timer.
+set -u
+dir="${XDG_DATA_HOME:-$HOME/.local/share}/g733-battery"
+log="$dir/log.csv"
+mkdir -p "$dir"
+[ -s "$log" ] || echo "time,status,level_pct,voltage_mv" > "$log"
+
+json=$(headsetcontrol -o json 2>/dev/null)
+row=$(jq -r '
+  (.devices // [])[0] as $d
+  | if $d == null then "NO_DEVICE,,"
+    else [($d.battery.status // $d.status // "UNKNOWN"),
+          ($d.battery.level // ""),
+          ($d.battery.voltage_mv // "")] | map(tostring) | join(",")
+    end' <<<"$json" 2>/dev/null) || row="ERROR,,"
+
+echo "$(date -Iseconds),$row" >> "$log"

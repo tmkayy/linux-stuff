@@ -1,0 +1,48 @@
+#! /bin/sh
+# Optional helper for the Miku Dating Sim GRUB theme.
+#
+# Puts other operating systems found by os-prober (Windows) directly
+# under the main Linux entry, above "Advanced options", so Linux sits
+# right above Windows as the art expects:
+#
+#   CachyOS Linux
+#   Windows Boot Manager
+#   Advanced options for CachyOS Linux
+#   ...
+#
+# It runs the stock 10_linux and 30_os-prober itself, so those two must
+# be made non-executable or every entry would appear twice:
+#
+#   sudo install -m 755 extras/10_linux_windows_first /etc/grub.d/
+#   sudo chmod -x /etc/grub.d/10_linux /etc/grub.d/30_os-prober
+#   sudo grub-mkconfig -o /boot/grub/grub.cfg
+#
+# A grub package update makes them executable again. When that happens
+# this script outputs nothing and prints a warning, so the menu goes back
+# to the normal order instead of listing everything twice. Run the chmod
+# and grub-mkconfig lines again to restore the order.
+#
+# To undo: sudo rm /etc/grub.d/10_linux_windows_first
+#          sudo chmod +x /etc/grub.d/10_linux /etc/grub.d/30_os-prober
+#          sudo grub-mkconfig -o /boot/grub/grub.cfg
+set -e
+
+dir=$(dirname "$0")
+
+if [ -x "$dir/10_linux" ] || [ -x "$dir/30_os-prober" ]; then
+  echo "10_linux_windows_first: 10_linux or 30_os-prober is executable again;" >&2
+  echo "  using the normal menu order. To put Windows under Linux again run:" >&2
+  echo "  chmod -x $dir/10_linux $dir/30_os-prober && grub-mkconfig -o <grub.cfg>" >&2
+  exit 0
+fi
+
+linux=$(sh "$dir/10_linux")
+other=$(sh "$dir/30_os-prober")
+
+# Insert the os-prober entries before the first top-level submenu
+# (Advanced options); if there is none, after all Linux entries.
+printf '%s\n' "$linux" | OTHER="$other" awk '
+  !done && /^submenu / { print ENVIRON["OTHER"]; done = 1 }
+  { print }
+  END { if (!done) print ENVIRON["OTHER"] }
+'

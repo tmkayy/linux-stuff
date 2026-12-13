@@ -1,0 +1,68 @@
+# =============================
+# Miku Dating Sim GRUB Theme
+# Matrix Morpheus-inspired
+# =============================
+
+# Background and general settings
+# generic.png is the art with an empty dialog/gift box. It shows for any
+# entry that has no matching icons/<class>.png (Advanced options,
+# snapshots, UEFI Firmware Settings, ...).
+desktop-image: "generic.png"
+desktop-image-scale-method: "stretch"
+desktop-color: "#000000"
+title-text: ""
+terminal-font: "font.pf2"
+terminal-left: "5%"
+terminal-top: "80%"
+terminal-width: "100%"
+terminal-height: "100%"
+
+# Art menu: one full-screen picture per entry. GRUB paints components
+# in reverse order, so this menu is drawn on top of the text menu below:
+# entries with a picture (Linux, Windows) hide the text, entries without
+# one leave the text and generic.png visible.
++ boot_menu {
+    left = 0%
+    top = 0%
+    width = 110%
+    height = 100%
+    item_font = "font.pf2"
+    item_color = "#00AA00"
+    selected_item_color = "#FFFFFF"
+    selected_item_font = "font.pf2"
+    icon_width = 1920
+    icon_height = 1080
+    item_height = 1080
+    item_width = 100
+    item_padding = 0
+    item_icon_space = 0
+    item_spacing = 0
+    scrollbar = false
+}
+
+# Text menu: prints the selected entry's name inside the dialog box.
+# It uses the same full-screen row as the art menu above, so both
+# always scroll together; dialog.pf2 is built with a tall ascent
+# (grub-mkfont -s 28 -c 460 -d 8) so the vertically centred text lands on
+# the dialog line instead of mid-screen. Names wider than the box are
+# clipped at its right edge.
++ boot_menu {
+    left = 30%
+    top = 0%
+    width = 40%
+    height = 100%
+    item_font = "Fantasque Sans Mono Bold 28"
+    selected_item_font = "Fantasque Sans Mono Bold 28"
+    item_color = "#124055"
+    selected_item_color = "#124055"
+    # Not 0: GRUB scales each entry's picture to this size even in this
+    # menu, and a 0x0 scale fails with "zero dimension" when booting an
+    # entry that has a picture. The 1px copy is hidden under the art menu.
+    icon_width = 1
+    icon_height = 1
+    item_icon_space = 0
+    item_height = 1080
+    item_padding = 0
+    item_spacing = 0
+    scrollbar = false
+}
