@@ -1,0 +1,19 @@
+diff --git a/crates/codecs/src/mp4.rs b/crates/codecs/src/mp4.rs
+index d64eb8a..62aa065 100644
+--- a/crates/codecs/src/mp4.rs
++++ b/crates/codecs/src/mp4.rs
+@@ -838,7 +838,13 @@ fn snap_to_frame_grid(file: &mut Mp4File, vtrack: Option<usize>) {
+         if off_grid * 4 * step_den >= step_num {
+             return None;
+         }
+-        Some((n, if off_grid <= 1 { pts } else { i64::try_from(at).ok()? }))
++        // local patch: a one-unit offset is the timescale's rounding only where a unit is coarse
++        // (milliseconds); with fine units (OBS writes microseconds) a stamp one unit *after* its
++        // grid point is jitter, and the lookup, which rounds the request to the nearest unit, missed
++        // it: the frame before was shown twice and this one never (about a fifth of the frames of
++        // OBS recordings). Only late stamps move; one before its point is found already.
++        let late_jitter = i128::from(pts) > at && step_num >= 100 * step_den;
++        Some((n, if off_grid <= 1 && !late_jitter { pts } else { i64::try_from(at).ok()? }))
+     };
+     let Some(snapped) = t.samples.iter().map(|s| snap(s.pts)).collect::<Option<Vec<_>>>() else { return };
+     // Two pictures by one grid point: not a constant rate. Checked on the index, not the new time:

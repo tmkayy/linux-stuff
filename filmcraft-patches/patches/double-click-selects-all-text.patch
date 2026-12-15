@@ -1,0 +1,22 @@
+diff --git a/crates/ui-egui/src/panels/graphics/overlay.rs b/crates/ui-egui/src/panels/graphics/overlay.rs
+index 6682e6a..26ddd45 100644
+--- a/crates/ui-egui/src/panels/graphics/overlay.rs
++++ b/crates/ui-egui/src/panels/graphics/overlay.rs
+@@ -543,9 +543,14 @@ fn click(
+                     && let Some((x, y)) = v.to_local(p)
+                 {
+                     let previous_selection = (ed.caret, ed.anchor);
+-                    ed.caret = text_layout(tp).hit(x, y);
+-                    if !ui.input(|i| i.modifiers.shift) {
+-                        ed.anchor = ed.caret;
++                    if resp.double_clicked() {
++                        // double-click selects all the text (like Ctrl+A), with any tool
++                        (ed.anchor, ed.caret) = (0, tp.text.len());
++                    } else {
++                        ed.caret = text_layout(tp).hit(x, y);
++                        if !ui.input(|i| i.modifiers.shift) {
++                            ed.anchor = ed.caret;
++                        }
+                     }
+                     if previous_selection != (ed.caret, ed.anchor) {
+                         app.invalidate_ime_composition();

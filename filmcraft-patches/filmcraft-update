@@ -1,0 +1,130 @@
+#!/bin/bash
+# Build the newest AUR FilmCraft with the local patches applied, and install it.
+#
+#   filmcraft-update           update if needed (asks before installing)
+#   filmcraft-update --check   only test whether the patches fit the newest version
+#   filmcraft-update --build   build the package but do not install it
+#   filmcraft-update --force   rebuild even if the patched version is already installed
+#
+# Patches: ~/.local/share/filmcraft-patches/*.patch (delete or rename one to leave it out).
+# Nothing installed is touched until the build has succeeded.
+set -euo pipefail
+
+patches=${FILMCRAFT_PATCHES:-$HOME/.local/share/filmcraft-patches}
+work=${XDG_CACHE_HOME:-$HOME/.cache}/filmcraft-update
+suffix=10   # added to the AUR release number: 0.21.1-1 becomes 0.21.1-1.10
+
+say() { printf '\n\033[1;34m==>\033[0m \033[1m%s\033[0m\n' "$*"; }
+die() { printf '\n\033[1;31mError:\033[0m %s\n' "$*" >&2; exit 1; }
+ask() { local a; read -rp "$1 [y/N] " a && [[ $a == [yY]* ]]; }
+
+mode=install force=
+for arg in "$@"; do
+	case $arg in
+		--check) mode=check ;;
+		--build) mode=build ;;
+		--force) force=1 ;;
+		-h|--help) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit ;;
+		*) die "unknown option $arg (try --help)" ;;
+	esac
+done
+[[ $EUID -ne 0 ]] || die "run this as your normal user, not with sudo"
+shopt -s nullglob
+all=("$patches"/*.patch)
+(( ${#all[@]} )) || die "no patches in $patches"
+
+mkdir -p "$work"
+exec 9>"$work/lock"
+flock -n 9 || die "filmcraft-update is already running"
+
+say "Getting the newest FilmCraft from the AUR"
+rm -rf "$work/aur"
+git clone -q --depth 1 https://aur.archlinux.org/filmcraft.git "$work/aur" || die "could not reach the AUR"
+cd "$work/aur"
+ver=$(sed -n 's/^[[:space:]]*pkgver = //p' .SRCINFO)
+rel=$(sed -n 's/^[[:space:]]*pkgrel = //p' .SRCINFO)
+[[ -n $ver && -n $rel ]] || die "could not read the version from the AUR package"
+target=$ver-$rel.$suffix
+installed=$(pacman -Q filmcraft 2>/dev/null | cut -d' ' -f2 || true)
+echo "installed: ${installed:-none}    newest: $ver-$rel    will build: $target"
+if [[ $mode == install && -z $force && $installed == "$target" ]]; then
+	echo "The newest version is already installed with the patches."
+	exit 0
+fi
+
+# A finished build that was not installed yet (from --build, or a cancelled install) is reused,
+# unless a patch was added, removed or edited since.
+pkg=$work/packages/filmcraft-$target-x86_64.pkg.tar.zst
+if [[ $mode == install && -z $force && -f $pkg && ! $patches -nt $pkg && -z $(find "$patches" -name '*.patch' -newer "$pkg") ]]; then
+	say "Installing the build made earlier (asks for your password)"
+	sudo pacman -U "$pkg"
+	say "Done. Restart FilmCraft if it is open."
+	exit 0
+fi
+
+# The build recipe runs as you, so show what changed in it since the last one you accepted.
+# Version and checksum lines change with every release and are left out.
+recipe() { grep -vE "^(pkgver|pkgrel|sha256sums|b2sums)=" "$1"; }
+if [[ ! -f $work/PKGBUILD.accepted ]] || ! diff -q <(recipe "$work/PKGBUILD.accepted") <(recipe PKGBUILD) >/dev/null; then
+	say "The AUR build recipe is new or has changed"
+	if [[ -f $work/PKGBUILD.accepted ]]; then
+		diff -u <(recipe "$work/PKGBUILD.accepted") <(recipe PKGBUILD) || true
+	else
+		cat PKGBUILD
+	fi
+	ask "Continue with this recipe?" || die "stopped; nothing was changed"
+fi
+cp PKGBUILD "$work/PKGBUILD.accepted"
+
+sed -i "s/^pkgrel=.*/pkgrel=$rel.$suffix/" PKGBUILD
+export BUILDDIR=$work/build PKGDEST=$work/packages SRCDEST=$work/sources
+rm -rf "$BUILDDIR"
+mkdir -p "$BUILDDIR" "$PKGDEST" "$SRCDEST"
+
+say "Downloading and unpacking the source"
+makepkg --nobuild --syncdeps --needed || die "could not prepare the source"
+src=$(echo "$BUILDDIR"/filmcraft/src/filmcraft-*/Cargo.toml)
+src=${src%/Cargo.toml}
+[[ -d $src/crates ]] || die "the source is not laid out as expected ($src)"
+
+say "Applying patches"
+skipped=()
+for p in "${all[@]}"; do
+	name=$(basename "$p" .patch)
+	if patch -d "$src" -Np1 --dry-run -s -i "$p" >"$work/$name.log" 2>&1; then
+		patch -d "$src" -Np1 -s --no-backup-if-mismatch -i "$p"
+		echo "  ok       $name"
+	else
+		echo "  SKIPPED  $name (does not fit $ver; details: $work/$name.log)"
+		skipped+=("$name")
+	fi
+done
+if (( ${#skipped[@]} )); then
+	echo
+	echo "FilmCraft changed the code these patches touch: ${skipped[*]}"
+	echo "They need adjusting, or FilmCraft may now include the same change itself."
+fi
+if [[ $mode == check ]]; then
+	rm -rf "$BUILDDIR"
+	exit $(( ${#skipped[@]} > 0 ))
+fi
+(( ${#skipped[@]} < ${#all[@]} )) || die "no patch fits; nothing was changed"
+if (( ${#skipped[@]} )); then
+	ask "Build without them?" || die "stopped; your installed FilmCraft was not changed"
+fi
+
+say "Building FilmCraft $target (about 5 to 10 minutes)"
+makepkg --noextract --force || die "the build failed; your installed FilmCraft was not changed"
+[[ -f $pkg ]] || die "the build finished but $pkg is missing"
+rm -rf "$BUILDDIR"   # several GB
+find "$PKGDEST" -name 'filmcraft-*.pkg.tar.*' ! -name "$(basename "$pkg")" ! -name "filmcraft-$installed-*" -delete
+find "$SRCDEST" -name 'filmcraft-*.tar.gz' ! -name "filmcraft-$ver.tar.gz" -delete
+
+if [[ $mode == build ]]; then
+	say "Built $pkg"
+	echo "Install it with: sudo pacman -U \"$pkg\""
+	exit 0
+fi
+say "Installing (asks for your password)"
+sudo pacman -U "$pkg"
+say "Done. Restart FilmCraft if it is open."

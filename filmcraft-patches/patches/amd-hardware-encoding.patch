@@ -1,0 +1,595 @@
+diff --git a/crates/export/src/job.rs b/crates/export/src/job.rs
+index 9cd2382..24ce74c 100644
+--- a/crates/export/src/job.rs
++++ b/crates/export/src/job.rs
+@@ -303,6 +303,16 @@ impl Exporter {
+             progress.set_status(format!("Exporting {} frames ({})", nframes, settings.format.label()));
+         }
+         let (venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
++        // local patch: a hardware encoder has no analysis pass, so two-pass VBR runs as one hardware pass
++        let two_pass = if two_pass && venc.hardware().is_some() {
++            settings.h264_pass = H264Pass::Single;
++            if !settings.part_of_batch {
++                progress.total.store(nframes, Ordering::Relaxed);
++            }
++            false
++        } else {
++            two_pass
++        };
+         log::info!("{} export: {} encoder", settings.video_format().label(), venc.hardware().unwrap_or("software"));
+         let warnings: Vec<String> = software_fallback(&settings, venc.as_ref(), declined).into_iter().collect();
+         for w in &warnings {
+diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
+index 3386ce6..f912573 100644
+--- a/crates/platform/src/lib.rs
++++ b/crates/platform/src/lib.rs
+@@ -49,6 +49,8 @@ pub mod nvenc;
+ pub mod thread_priority;
+ #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+ pub mod vaapi;
++#[cfg(target_os = "linux")]
++pub mod vaapi_encode;
+ #[cfg(target_os = "macos")]
+ #[allow(unsafe_code)]
+ pub mod videotoolbox;
+@@ -71,6 +73,14 @@ pub enum Availability {
+ /// harmless). Streams they do not take, and every stream while hardware decoding is Off, keep
+ /// using FilmCraft's own decoders.
+ pub fn register() -> Availability {
++    // local patch: AMD / Intel hardware encoding through ffmpeg's VA-API encoders (registered
++    // first, so NVENC, registered after it, is still asked first on NVIDIA machines)
++    #[cfg(target_os = "linux")]
++    {
++        filmcraft_export::register_encoder(vaapi_encode::factory);
++        filmcraft_export::register_format_probe(filmcraft_export::Format::Hevc, vaapi_encode::hevc_available);
++        vaapi_encode::warm_probes();
++    }
+     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+     filmcraft_export::register_encoder(nvenc::export::factory);
+     #[cfg(target_os = "macos")]
+diff --git a/crates/platform/src/vaapi_encode.rs b/crates/platform/src/vaapi_encode.rs
+new file mode 100644
+index 0000000..570e0b6
+--- /dev/null
++++ b/crates/platform/src/vaapi_encode.rs
+@@ -0,0 +1,540 @@
++//! AMD (and Intel) hardware encoding on Linux through ffmpeg's VA-API encoders (local patch).
++//!
++//! [`factory`] is registered as an Export encoder. It runs `ffmpeg` as a child process: FilmCraft
++//! converts each picture to BT.709 limited-range 4:2:0 exactly as the software encoder does,
++//! writes it to ffmpeg's stdin, and ffmpeg encodes it on the GPU (`h264_vaapi` / `hevc_vaapi`)
++//! and writes an Annex B stream to its stdout. A reader thread cuts that stream into access units
++//! at the access unit delimiters ffmpeg is asked to write, and each one becomes an MP4 sample
++//! (length-prefixed NAL units without parameter sets, which go into the sample entry).
++//!
++//! - H.264 is taken when Export ▸ Hardware Encoding is on; anything it does not take falls back
++//!   to the software encoder as before. Two-pass VBR runs as a single hardware VBR pass (the job
++//!   skips its analysis pass for a hardware encoder).
++//! - H.265 has no software encoder on Linux: with VA-API available, choosing the format is the
++//!   opt-in (SDR Main only; HDR is tone-mapped to SDR because no HDR probe is registered).
++//!
++//! No B-frames are used, so decode order is presentation order (no composition offsets).
++//! `FILMCRAFT_VAAPI_DEVICE` overrides the render node (default `/dev/dri/renderD128`).
++use std::cell::RefCell;
++use std::collections::VecDeque;
++use std::io::{Read, Write};
++use std::process::{Child, ChildStdin, Command, Stdio};
++use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
++use std::sync::{Arc, Mutex, OnceLock};
++use std::thread::JoinHandle;
++use std::time::Duration;
++
++use filmcraft_export::{
++    BitrateMode, ColorSignal, EncodedPacket, EncoderFrame, ExportError, ExportSettings, FieldOrder, Format, H264Pass, H264Profile, HardwareEncoding,
++    Result, VideoEncoder,
++};
++use filmcraft_isobmff::{AvcConfig, SampleEntry};
++use filmcraft_time::FrameRate;
++
++use crate::nvenc::{Codec, annex_b_to_length_prefixed_for};
++
++const NAME: &str = "VA-API";
++
++fn device() -> String {
++    std::env::var("FILMCRAFT_VAAPI_DEVICE").unwrap_or_else(|_| "/dev/dri/renderD128".into())
++}
++
++fn ffmpeg() -> String {
++    std::env::var("FILMCRAFT_FFMPEG").unwrap_or_else(|_| "ffmpeg".into())
++}
++
++fn encoder_name(codec: Codec) -> &'static str {
++    match codec {
++        Codec::H264 => "h264_vaapi",
++        Codec::Hevc => "hevc_vaapi",
++    }
++}
++
++/// Whether ffmpeg can encode `codec` on the VA-API device (a tiny test encode, asked once).
++pub fn available(codec: Codec) -> bool {
++    static H264: OnceLock<bool> = OnceLock::new();
++    static HEVC: OnceLock<bool> = OnceLock::new();
++    let cell = match codec {
++        Codec::H264 => &H264,
++        Codec::Hevc => &HEVC,
++    };
++    *cell.get_or_init(|| {
++        let ok = Command::new(ffmpeg())
++            .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-vaapi_device", &device()])
++            .args(["-f", "lavfi", "-i", "color=c=gray:s=640x360:r=25", "-frames:v", "3"])
++            .args(["-vf", "format=nv12,hwupload", "-c:v", encoder_name(codec), "-f", "null", "-"])
++            .stdin(Stdio::null())
++            .stdout(Stdio::null())
++            .stderr(Stdio::null())
++            .status()
++            .is_ok_and(|s| s.success());
++        log::info!("{NAME} {} encoding through ffmpeg: {}", encoder_name(codec), if ok { "available" } else { "not available" });
++        ok
++    })
++}
++
++/// [`available`] for H.265, as an Export format probe.
++pub fn hevc_available() -> bool {
++    available(Codec::Hevc)
++}
++
++/// Ask both probes on a thread of their own, so the format list need not wait for them.
++pub fn warm_probes() {
++    std::thread::Builder::new()
++        .name("vaapi-encode-probe".into())
++        .spawn(|| {
++            available(Codec::H264);
++            available(Codec::Hevc);
++        })
++        .ok();
++}
++
++/// The ffmpeg arguments for an export, or why VA-API does not take it.
++fn args(codec: Codec, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> std::result::Result<Vec<String>, String> {
++    if s.format.is_mxf() {
++        return Err("MXF".into());
++    }
++    if s.signal.is_hdr() || s.signal != ColorSignal::default() {
++        return Err("HDR / non-BT.709 colour".into());
++    }
++    if matches!(s.h264_pass, H264Pass::Second(_)) {
++        return Err("second pass of a two-pass encode".into());
++    }
++    if codec == Codec::H264 && s.h264_intra_only {
++        return Err("all-intra H.264".into());
++    }
++    if s.pixel_aspect.is_some_and(|(n, d)| n != d) {
++        return Err("non-square pixels".into());
++    }
++    if s.field_order != FieldOrder::Progressive {
++        return Err("interlaced output".into());
++    }
++    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) || w > 8192 || h > 8192 {
++        return Err(format!("{w}x{h} (VA-API needs even dimensions up to 8192)"));
++    }
++    if rate.num <= 0 || rate.den <= 0 {
++        return Err("frame rate".into());
++    }
++    let profile = match (codec, s.h264_profile) {
++        (Codec::Hevc, _) => "main",
++        (Codec::H264, H264Profile::Baseline) => "constrained_baseline",
++        (Codec::H264, H264Profile::Main) => "main",
++        (Codec::H264, H264Profile::High) => "high",
++        (Codec::H264, H264Profile::High10) => return Err("High 10".into()),
++    };
++    let fps = f64::from(u32::try_from(rate.num).unwrap_or(u32::MAX)) / f64::from(u32::try_from(rate.den).unwrap_or(1));
++    let keyint = s.keyframe_distance.filter(|k| *k > 0).unwrap_or_else(|| (fps * 2.0).round().max(1.0) as u32);
++    let kbps = s.bitrate_kbps.max(100);
++    let max_kbps = s.max_bitrate_kbps.filter(|m| *m >= kbps).unwrap_or_else(|| kbps.saturating_add(kbps / 2));
++
++    let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-vaapi_device"].map(String::from).to_vec();
++    a.push(device());
++    a.extend(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"].map(String::from));
++    a.extend(["-s".into(), format!("{w}x{h}"), "-framerate".into(), format!("{}/{}", rate.num, rate.den), "-i".into(), "pipe:0".into()]);
++    a.extend(["-vf", "format=nv12,hwupload", "-c:v", encoder_name(codec), "-profile:v", profile].map(String::from));
++    if codec == Codec::H264
++        && let Some(level) = s.h264_level
++    {
++        a.extend(["-level".into(), format!("{}.{}", level / 10, level % 10)]);
++    }
++    match s.bitrate_mode {
++        BitrateMode::Crf => {
++            let qp = s.crf.clamp(1.0, 51.0).round() as u32;
++            a.extend(["-rc_mode".into(), "CQP".into(), "-qp".into(), qp.to_string()]);
++        }
++        BitrateMode::Cbr => {
++            a.extend(["-rc_mode".into(), "CBR".into(), "-b:v".into(), format!("{kbps}k"), "-maxrate".into(), format!("{kbps}k")]);
++            a.extend(["-bufsize".into(), format!("{}k", kbps.saturating_mul(2))]);
++        }
++        // one-pass and two-pass VBR: the hardware encoder has a single pass
++        _ => {
++            a.extend(["-rc_mode".into(), "VBR".into(), "-b:v".into(), format!("{kbps}k"), "-maxrate".into(), format!("{max_kbps}k")]);
++            a.extend(["-bufsize".into(), format!("{}k", max_kbps.saturating_mul(2))]);
++        }
++    }
++    a.extend(["-g".into(), keyint.to_string(), "-bf".into(), "0".into(), "-aud".into(), "1".into()]);
++    if codec == Codec::H264 {
++        a.extend(["-sei", "0"].map(String::from));
++    }
++    a.extend(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"].map(String::from));
++    a.extend(["-flush_packets", "1", "-f", if codec == Codec::H264 { "h264" } else { "hevc" }, "pipe:1"].map(String::from));
++    Ok(a)
++}
++
++/// Start codes and NAL units of an Annex B buffer: the (start, end) of each NAL payload.
++fn nal_ranges(d: &[u8]) -> Vec<(usize, usize)> {
++    let mut starts = Vec::new();
++    let mut i = 0;
++    while i + 3 <= d.len() {
++        if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 {
++            starts.push((i, i + 3));
++            i += 3;
++        } else {
++            i += 1;
++        }
++    }
++    let mut out = Vec::with_capacity(starts.len());
++    for (k, &(_, payload)) in starts.iter().enumerate() {
++        let mut end = starts.get(k + 1).map_or(d.len(), |s| s.0);
++        // a 4-byte start code's leading zero belongs to the next start code
++        while end > payload && d[end - 1] == 0 && starts.get(k + 1).is_some() {
++            end -= 1;
++        }
++        out.push((payload, end));
++    }
++    out
++}
++
++fn nal_kind(codec: Codec, first: u8) -> u8 {
++    match codec {
++        Codec::H264 => first & 0x1f,
++        Codec::Hevc => (first >> 1) & 0x3f,
++    }
++}
++
++fn is_aud(codec: Codec, first: u8) -> bool {
++    nal_kind(codec, first) == if codec == Codec::H264 { 9 } else { 35 }
++}
++
++/// Cut ffmpeg's stdout into access units (each starting at its delimiter) and send them on.
++fn read_access_units(codec: Codec, mut out: impl Read, tx: std::sync::mpsc::Sender<Vec<u8>>) {
++    let mut buf: Vec<u8> = Vec::new();
++    let mut chunk = vec![0u8; 1 << 16];
++    loop {
++        let n = match out.read(&mut chunk) {
++            Ok(0) | Err(_) => break,
++            Ok(n) => n,
++        };
++        buf.extend_from_slice(&chunk[..n]);
++        // every delimiter after the first one ends the access unit before it; the last
++        // (possibly incomplete) unit stays in the buffer
++        let auds: Vec<usize> = nal_ranges(&buf).into_iter().filter(|(s, e)| e > s && is_aud(codec, buf[*s])).map(|(s, _)| if s >= 4 && buf[s - 4] == 0 { s - 4 } else { s - 3 }).collect();
++        if auds.len() >= 2 {
++            let last = *auds.last().unwrap_or(&0);
++            let mut cut = auds[0];
++            for &next in &auds[1..] {
++                if tx.send(buf[cut..next].to_vec()).is_err() {
++                    return;
++                }
++                cut = next;
++            }
++            debug_assert_eq!(cut, last);
++            buf.drain(..last);
++        }
++    }
++    if !buf.is_empty() {
++        let _ = tx.send(buf);
++    }
++}
++
++#[derive(Default)]
++struct Headers {
++    vps: Option<Vec<u8>>,
++    sps: Option<Vec<u8>>,
++    pps: Option<Vec<u8>>,
++}
++
++struct Shared {
++    headers: Headers,
++    /// Access units received while waiting for the parameter sets, not yet handed out.
++    pending: VecDeque<Vec<u8>>,
++}
++
++struct VaapiEncoder {
++    codec: Codec,
++    w: u32,
++    h: u32,
++    rate: FrameRate,
++    child: Option<Child>,
++    stdin: Option<ChildStdin>,
++    rx: Receiver<Vec<u8>>,
++    reader: Option<JoinHandle<()>>,
++    stderr: Arc<Mutex<String>>,
++    shared: RefCell<Shared>,
++    y: Vec<u8>,
++    u: Vec<u8>,
++    v: Vec<u8>,
++}
++
++impl VaapiEncoder {
++    fn spawn(codec: Codec, w: u32, h: u32, rate: FrameRate, args: Vec<String>) -> std::result::Result<Self, String> {
++        let mut child = Command::new(ffmpeg())
++            .args(&args)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped())
++            .spawn()
++            .map_err(|e| format!("could not start ffmpeg: {e}"))?;
++        let stdin = child.stdin.take();
++        let stdout = child.stdout.take().ok_or("no ffmpeg stdout")?;
++        let stderr_pipe = child.stderr.take();
++        let stderr = Arc::new(Mutex::new(String::new()));
++        if let Some(mut pipe) = stderr_pipe {
++            let sink = stderr.clone();
++            std::thread::Builder::new()
++                .name("vaapi-encode-stderr".into())
++                .spawn(move || {
++                    let mut s = String::new();
++                    let _ = pipe.read_to_string(&mut s);
++                    sink.lock().unwrap_or_else(|e| e.into_inner()).push_str(&s);
++                })
++                .map_err(|e| e.to_string())?;
++        }
++        let (tx, rx) = channel();
++        let reader = std::thread::Builder::new()
++            .name("vaapi-encode-reader".into())
++            .spawn(move || read_access_units(codec, stdout, tx))
++            .map_err(|e| e.to_string())?;
++        log::info!("{NAME} export: ffmpeg {}", args.join(" "));
++        Ok(VaapiEncoder {
++            codec,
++            w,
++            h,
++            rate,
++            child: Some(child),
++            stdin,
++            rx,
++            reader: Some(reader),
++            stderr,
++            shared: RefCell::new(Shared { headers: Headers::default(), pending: VecDeque::new() }),
++            y: Vec::new(),
++            u: Vec::new(),
++            v: Vec::new(),
++        })
++    }
++
++    fn ffmpeg_error(&self, what: &str) -> ExportError {
++        // give the stderr thread a moment to collect ffmpeg's last words
++        std::thread::sleep(Duration::from_millis(100));
++        let err = self.stderr.lock().unwrap_or_else(|e| e.into_inner()).trim().to_string();
++        ExportError::Encode(format!("{NAME} (ffmpeg {}): {what}{}{err}", encoder_name(self.codec), if err.is_empty() { "" } else { ": " }))
++    }
++
++    /// Note the parameter sets of an access unit.
++    fn take_headers(&self, au: &[u8]) {
++        let mut sh = self.shared.borrow_mut();
++        for (s, e) in nal_ranges(au) {
++            if e <= s {
++                continue;
++            }
++            let nal = &au[s..e];
++            let slot = match (self.codec, nal_kind(self.codec, nal[0])) {
++                (Codec::H264, 7) | (Codec::Hevc, 33) => &mut sh.headers.sps,
++                (Codec::H264, 8) | (Codec::Hevc, 34) => &mut sh.headers.pps,
++                (Codec::Hevc, 32) => &mut sh.headers.vps,
++                _ => continue,
++            };
++            if slot.is_none() {
++                *slot = Some(nal.to_vec());
++            }
++        }
++    }
++
++    fn have_headers(&self) -> bool {
++        let sh = self.shared.borrow();
++        sh.headers.sps.is_some() && sh.headers.pps.is_some() && (self.codec == Codec::H264 || sh.headers.vps.is_some())
++    }
++
++    /// Wait (up to a minute) for the first access unit carrying the parameter sets.
++    fn wait_for_headers(&self) {
++        while !self.have_headers() {
++            match self.rx.recv_timeout(Duration::from_secs(60)) {
++                Ok(au) => {
++                    self.take_headers(&au);
++                    self.shared.borrow_mut().pending.push_back(au);
++                }
++                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
++            }
++        }
++    }
++
++    fn packet(&self, au: &[u8]) -> Result<Option<EncodedPacket>> {
++        self.take_headers(au);
++        let key = nal_ranges(au).iter().any(|&(s, e)| {
++            e > s && {
++                let k = nal_kind(self.codec, au[s]);
++                match self.codec {
++                    Codec::H264 => k == 5,
++                    Codec::Hevc => (16..=21).contains(&k),
++                }
++            }
++        });
++        let data = annex_b_to_length_prefixed_for(self.codec, au).map_err(|e| ExportError::Encode(format!("{NAME}: {e}")))?;
++        if data.is_empty() {
++            return Ok(None);
++        }
++        Ok(Some(EncodedPacket { data, key, duration: u32::try_from(self.rate.den).unwrap_or(u32::MAX), composition_offset: 0 }))
++    }
++
++    /// Everything ffmpeg has written so far (`wait`: until it is done).
++    fn drain(&mut self, wait: bool) -> Result<Vec<EncodedPacket>> {
++        let mut aus: Vec<Vec<u8>> = self.shared.borrow_mut().pending.drain(..).collect();
++        if wait {
++            aus.extend(self.rx.iter());
++        } else {
++            aus.extend(self.rx.try_iter());
++        }
++        let mut out = Vec::with_capacity(aus.len());
++        for au in aus {
++            if let Some(p) = self.packet(&au)? {
++                out.push(p);
++            }
++        }
++        Ok(out)
++    }
++}
++
++impl VideoEncoder for VaapiEncoder {
++    fn sample_entry(&self) -> SampleEntry {
++        self.wait_for_headers();
++        let sh = self.shared.borrow();
++        let (w, h) = (u16::try_from(self.w).unwrap_or(u16::MAX), u16::try_from(self.h).unwrap_or(u16::MAX));
++        let sps = sh.headers.sps.clone().unwrap_or_default();
++        let pps = sh.headers.pps.clone().unwrap_or_default();
++        match self.codec {
++            Codec::H264 => SampleEntry::avc(AvcConfig::new(vec![sps], vec![pps], 4), w, h),
++            Codec::Hevc => {
++                let vps = sh.headers.vps.clone().unwrap_or_default();
++                let config = crate::nvenc::hevc::hevc_config(&vps, &sps, &pps, (self.w, self.h), 8).unwrap_or_else(|e| {
++                    log::error!("{NAME}: H.265 configuration record: {e}");
++                    Default::default()
++                });
++                let mut e = SampleEntry::hevc(config, w, h);
++                ColorSignal::default().apply_to(&mut e, false);
++                e
++            }
++        }
++    }
++
++    fn timescale(&self) -> u32 {
++        u32::try_from(self.rate.num).unwrap_or(u32::MAX)
++    }
++
++    fn encode(&mut self, f: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
++        if f.width != self.w || f.height != self.h {
++            return Err(ExportError::Encode(format!("{NAME}: a {}x{} picture for a {}x{} encoder", f.width, f.height, self.w, self.h)));
++        }
++        let (w, h) = (self.w as usize, self.h as usize);
++        filmcraft_export::timed(filmcraft_export::Stage::Convert, || filmcraft_export::rgba_to_yuv420_8(f.rgba, w, h, &mut self.y, &mut self.u, &mut self.v));
++        let Some(stdin) = self.stdin.as_mut() else {
++            return Err(ExportError::Encode(format!("{NAME}: the encoder was already flushed")));
++        };
++        let written = stdin.write_all(&self.y).and_then(|_| stdin.write_all(&self.u)).and_then(|_| stdin.write_all(&self.v));
++        if let Err(e) = written {
++            return Err(self.ffmpeg_error(&format!("writing a picture failed ({e})")));
++        }
++        filmcraft_export::note_hw_encode_frame();
++        self.drain(false)
++    }
++
++    fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
++        // closing stdin ends ffmpeg's input; it then writes out the rest and exits
++        drop(self.stdin.take());
++        let packets = self.drain(true)?;
++        if let Some(r) = self.reader.take() {
++            let _ = r.join();
++        }
++        if let Some(mut child) = self.child.take() {
++            let status = child.wait().map_err(|e| ExportError::Encode(format!("{NAME}: {e}")))?;
++            if !status.success() {
++                return Err(self.ffmpeg_error(&format!("ffmpeg exited with {status}")));
++            }
++        }
++        Ok(packets)
++    }
++
++    fn hardware(&self) -> Option<&'static str> {
++        Some(NAME)
++    }
++}
++
++impl Drop for VaapiEncoder {
++    fn drop(&mut self) {
++        drop(self.stdin.take());
++        if let Some(mut child) = self.child.take() {
++            let _ = child.kill();
++            let _ = child.wait();
++        }
++    }
++}
++
++/// The Export encoder factory (see the module documentation).
++pub fn factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Option<Result<Box<dyn VideoEncoder>>> {
++    let codec = match format {
++        Format::H264 if s.hardware_encoding == HardwareEncoding::Auto => Codec::H264,
++        Format::Hevc => Codec::Hevc,
++        _ => return None,
++    };
++    if !available(codec) {
++        return None;
++    }
++    let declined = |why: &str| -> Option<Result<Box<dyn VideoEncoder>>> {
++        log::info!("{NAME} {} encoding declined: {why}", encoder_name(codec));
++        if codec == Codec::H264 {
++            filmcraft_export::note_hw_encode_declined_by(NAME, why);
++            None
++        } else {
++            filmcraft_export::note_hw_encode_declined();
++            Some(Err(ExportError::Unsupported(format!("H.265 export with {NAME}: {why}"))))
++        }
++    };
++    let args = match args(codec, w, h, rate, s) {
++        Ok(a) => a,
++        Err(why) => return declined(&why),
++    };
++    match VaapiEncoder::spawn(codec, w, h, rate, args) {
++        Ok(enc) => {
++            filmcraft_export::note_hw_encode_session();
++            Some(Ok(Box::new(enc)))
++        }
++        Err(why) => declined(&why),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn nal_ranges_handle_3_and_4_byte_start_codes() {
++        let d = [0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x65, 7];
++        let r = nal_ranges(&d);
++        assert_eq!(r.iter().map(|&(s, e)| &d[s..e]).collect::<Vec<_>>(), vec![&[9, 0xf0][..], &[0x67, 1, 2][..], &[0x65, 7][..]]);
++    }
++
++    #[test]
++    fn access_units_split_at_delimiters() {
++        let mut stream = Vec::new();
++        for k in 0..3u8 {
++            stream.extend_from_slice(&[0, 0, 0, 1, 9, 0xf0, 0, 0, 1, if k == 0 { 0x65 } else { 0x41 }, k]);
++        }
++        let (tx, rx) = channel();
++        read_access_units(Codec::H264, &stream[..], tx);
++        let aus: Vec<Vec<u8>> = rx.iter().collect();
++        assert_eq!(aus.len(), 3);
++        assert_eq!(aus[1], vec![0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 0x41, 1]);
++    }
++
++    /// Encodes real pictures on this machine's GPU (skipped where VA-API encoding is not available).
++    #[test]
++    fn encodes_on_the_gpu_when_available() {
++        for (format, codec) in [(Format::H264, Codec::H264), (Format::Hevc, Codec::Hevc)] {
++            if !available(codec) {
++                eprintln!("{} not available here: skipped", encoder_name(codec));
++                continue;
++            }
++            let s = ExportSettings { format, hardware_encoding: HardwareEncoding::Auto, bitrate_kbps: 4000, keyframe_distance: Some(10), ..Default::default() };
++            let mut enc = factory(format, 640, 360, FrameRate::FPS_24, &s).expect("taken").expect("opened");
++            assert_eq!(enc.hardware(), Some(NAME));
++            let mut packets = Vec::new();
++            for i in 0..25u64 {
++                let rgba: Vec<u8> = (0..640 * 360).flat_map(|p| [(p % 640) as u8, (i * 9) as u8, (p / 640) as u8, 255]).collect();
++                packets.extend(enc.encode(&EncoderFrame { width: 640, height: 360, rgba: &rgba, hdr: None, index: i }).unwrap());
++            }
++            let _ = enc.sample_entry();
++            packets.extend(enc.flush().unwrap());
++            assert_eq!(packets.len(), 25, "{codec:?}: one packet per picture");
++            assert!(packets[0].key && packets[10].key && packets[20].key && !packets[1].key, "{codec:?}: keyframes every 10");
++        }
++    }
++}

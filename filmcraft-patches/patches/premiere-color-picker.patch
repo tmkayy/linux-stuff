@@ -1,0 +1,742 @@
+diff --git a/crates/ui-egui/src/panels/effect_controls.rs b/crates/ui-egui/src/panels/effect_controls.rs
+index 22b0488..0a9722c 100644
+--- a/crates/ui-egui/src/panels/effect_controls.rs
++++ b/crates/ui-egui/src/panels/effect_controls.rs
+@@ -873,7 +873,7 @@ fn param_value_widget(
+             // and writing it as `Color32` keeps the swatch, the picker and the hex field agreed.
+             let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+             let mut srgb = egui::Color32::from_rgb(q(c[0]), q(c[1]), q(c[2]));
+-            let sw = egui::color_picker::color_edit_button_srgba(vui, &mut srgb, egui::color_picker::Alpha::Opaque);
++            let sw = crate::widgets::premiere_color::color_edit_button_srgba(vui, &mut srgb, crate::widgets::premiere_color::Alpha::Opaque);
+             app.auto.add(&format!("effectControls.{}.{}.swatch", e.effect, pkey), sw.rect, pd.label);
+             if sw.changed() {
+                 // `Alpha::Opaque` doesn't edit alpha, so the parameter keeps the one it had.
+@@ -1132,7 +1132,7 @@ pub fn lumetri_panel(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
+                         // colour parameter, so they must not be read through egui's linear `Rgba`.
+                         let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                         let mut srgb = egui::Color32::from_rgb(q(c[0]), q(c[1]), q(c[2]));
+-                        if egui::color_picker::color_edit_button_srgba(ui, &mut srgb, egui::color_picker::Alpha::Opaque).changed() {
++                        if crate::widgets::premiere_color::color_edit_button_srgba(ui, &mut srgb, crate::widgets::premiere_color::Alpha::Opaque).changed() {
+                             let v = [srgb.r() as f32 / 255.0, srgb.g() as f32 / 255.0, srgb.b() as f32 / 255.0, 1.0];
+                             actions.push(json!({"clip": clip.0, "effect": idx, "param": pd.id, "value": v}));
+                         }
+diff --git a/crates/ui-egui/src/panels/graphics/properties.rs b/crates/ui-egui/src/panels/graphics/properties.rs
+index 2fde839..4292456 100644
+--- a/crates/ui-egui/src/panels/graphics/properties.rs
++++ b/crates/ui-egui/src/panels/graphics/properties.rs
+@@ -267,11 +267,11 @@ impl Ctx<'_> {
+         let c = self.value(id).as_color().unwrap_or([1.0; 4]);
+         let mut c32 = color32(c);
+         // gradient stops carry opacity (#3094); the other colours stay opaque (the layer has its own opacity)
+-        let alpha = if id.starts_with("gradient_") { egui::color_picker::Alpha::OnlyBlend } else { egui::color_picker::Alpha::Opaque };
+-        let r = egui::color_picker::color_edit_button_srgba(vui, &mut c32, alpha);
++        let alpha = if id.starts_with("gradient_") { crate::widgets::premiere_color::Alpha::OnlyBlend } else { crate::widgets::premiere_color::Alpha::Opaque };
++        let r = crate::widgets::premiere_color::color_edit_button_srgba(vui, &mut c32, alpha);
+         self.auto(id, r.rect, id);
+         if r.changed() {
+-            self.set(id, json!(color_hex(c32.to_srgba_unmultiplied(), alpha != egui::color_picker::Alpha::Opaque)));
++            self.set(id, json!(color_hex(c32.to_srgba_unmultiplied(), alpha != crate::widgets::premiere_color::Alpha::Opaque)));
+         }
+     }
+     /// Draw a combo box for a choice parameter, register it for automation and emit the selected
+diff --git a/crates/ui-egui/src/panels/graphics_templates.rs b/crates/ui-egui/src/panels/graphics_templates.rs
+index 2bd1095..acf33fc 100644
+--- a/crates/ui-egui/src/panels/graphics_templates.rs
++++ b/crates/ui-egui/src/panels/graphics_templates.rs
+@@ -404,7 +404,7 @@ pub fn template_controls(
+                 let col = pv.and_then(|v| v.as_color()).unwrap_or([1.0; 4]);
+                 let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                 let mut c32 = Color32::from_rgb(q(col[0]), q(col[1]), q(col[2]));
+-                let r = egui::color_picker::color_edit_button_srgba(&mut vui, &mut c32, egui::color_picker::Alpha::Opaque);
++                let r = crate::widgets::premiere_color::color_edit_button_srgba(&mut vui, &mut c32, crate::widgets::premiere_color::Alpha::Opaque);
+                 autos.push((id, r.rect, c.name.clone()));
+                 if r.changed() {
+                     let [a, b2, cc, _] = c32.to_srgba_unmultiplied();
+diff --git a/crates/ui-egui/src/panels/menu_dialogs.rs b/crates/ui-egui/src/panels/menu_dialogs.rs
+index 48fa9dd..036eaed 100644
+--- a/crates/ui-egui/src/panels/menu_dialogs.rs
++++ b/crates/ui-egui/src/panels/menu_dialogs.rs
+@@ -488,7 +488,7 @@ fn color(ui: &mut egui::Ui, elems: &mut Elems, pre: &str, p: &mut Value, key: &s
+         ui.label(label);
+         let c = p.get(key).and_then(Value::as_str).and_then(filmcraft_color::parse_hex).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+         let mut rgb = [c[0], c[1], c[2]].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+-        let r = egui::color_picker::color_edit_button_srgb(ui, &mut rgb);
++        let r = crate::widgets::premiere_color::color_edit_button_srgb(ui, &mut rgb);
+         push(elems, format!("{pre}.{key}"), &r, label);
+         if r.changed() {
+             p[key] = json!(format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]));
+diff --git a/crates/ui-egui/src/panels/settings.rs b/crates/ui-egui/src/panels/settings.rs
+index 252b328..aa6e88b 100644
+--- a/crates/ui-egui/src/panels/settings.rs
++++ b/crates/ui-egui/src/panels/settings.rs
+@@ -614,7 +614,7 @@ fn draw_field(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, f: &Fi
+ fn color_field(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, key: &str, label: &str) {
+     let hex = choice_text(get(&d.values, key));
+     let mut rgb = settings::parse_hex(&hex).unwrap_or([128, 128, 128]);
+-    let r = egui::color_picker::color_edit_button_srgb(ui, &mut rgb);
++    let r = crate::widgets::premiere_color::color_edit_button_srgb(ui, &mut rgb);
+     app.auto.add(&format!("settings.{key}"), r.rect, label);
+     if r.changed() {
+         put(&mut d.values, key, json!(settings::hex(rgb)));
+@@ -756,7 +756,7 @@ fn custom(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, name: &str
+                         }
+                         let ck = format!("labels.colors.{id}.color");
+                         let mut rgb = settings::parse_hex(&choice_text(get(&d.values, &ck))).unwrap_or(l.rgb());
+-                        let c = egui::color_picker::color_edit_button_srgb(ui, &mut rgb);
++                        let c = crate::widgets::premiere_color::color_edit_button_srgb(ui, &mut rgb);
+                         app.auto.add(&format!("settings.{ck}"), c.rect, l.name());
+                         if c.changed() {
+                             put(&mut d.values, &ck, json!(settings::hex(rgb)));
+diff --git a/crates/ui-egui/src/panels/text.rs b/crates/ui-egui/src/panels/text.rs
+index cadf2a1..dfaac7a 100644
+--- a/crates/ui-egui/src/panels/text.rs
++++ b/crates/ui-egui/src/panels/text.rs
+@@ -741,7 +741,7 @@ fn style_strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, track_idx: us
+             actions.push(("captions.setStyle".into(), json!({"track": tr.id.0, "size": size})));
+         }
+         let mut col = Color32::from_rgba_unmultiplied(st.color[0], st.color[1], st.color[2], st.color[3]);
+-        let resp = egui::color_picker::color_edit_button_srgba(ui, &mut col, egui::color_picker::Alpha::Opaque);
++        let resp = crate::widgets::premiere_color::color_edit_button_srgba(ui, &mut col, crate::widgets::premiere_color::Alpha::Opaque);
+         app.auto.add("text.captions.style.color", resp.rect, "Text colour");
+         if resp.changed() {
+             let c = col.to_srgba_unmultiplied();
+diff --git a/crates/ui-egui/src/panels/transition_controls.rs b/crates/ui-egui/src/panels/transition_controls.rs
+index 6851738..615d336 100644
+--- a/crates/ui-egui/src/panels/transition_controls.rs
++++ b/crates/ui-egui/src/panels/transition_controls.rs
+@@ -526,7 +526,7 @@ fn param_widget(ui: &mut egui::Ui, elems: &mut Elems, pid: &str, label: &str, ki
+             // (`render/src/transitions`), so it must not be read through egui's linear colours
+             let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+             let mut srgb = egui::Color32::from_rgb(q(c[0]), q(c[1]), q(c[2]));
+-            let r = egui::color_picker::color_edit_button_srgba(ui, &mut srgb, egui::color_picker::Alpha::Opaque);
++            let r = crate::widgets::premiere_color::color_edit_button_srgba(ui, &mut srgb, crate::widgets::premiere_color::Alpha::Opaque);
+             elems.push((eid, r.rect, format!("{c:?}")));
+             let alpha = c[3];
+             r.changed().then(|| {
+diff --git a/crates/ui-egui/src/widgets.rs b/crates/ui-egui/src/widgets.rs
+index 3993051..36abce3 100644
+--- a/crates/ui-egui/src/widgets.rs
++++ b/crates/ui-egui/src/widgets.rs
+@@ -1,6 +1,7 @@
+ //! Small custom widgets in Premiere's visual language.
+ 
+ pub mod color_picker;
++pub mod premiere_color;
+ pub mod toolbar_fit;
+ 
+ use egui::{Align2, Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+diff --git a/crates/ui-egui/src/widgets/color_picker.rs b/crates/ui-egui/src/widgets/color_picker.rs
+index f4ee6ad..485c8f2 100644
+--- a/crates/ui-egui/src/widgets/color_picker.rs
++++ b/crates/ui-egui/src/widgets/color_picker.rs
+@@ -132,7 +132,7 @@ pub fn show(ui: &mut egui::Ui, auto: &mut Registry, hooks: &mut HostHooks, prefi
+     // through the linear floating-point representation used by effect parameters.
+     let [r, g, b] = draft.preview_rgb();
+     let mut color = Color32::from_rgb(r, g, b);
+-    let picker = ui.push_id(prefix, |ui| egui::color_picker::color_picker_color32(ui, &mut color, egui::color_picker::Alpha::Opaque));
++    let picker = ui.push_id(prefix, |ui| crate::widgets::premiere_color::color_picker_color32(ui, &mut color, crate::widgets::premiere_color::Alpha::Opaque));
+     auto.add_response(&format!("{prefix}.picker"), &picker.response, tl!("Color picker"));
+     if picker.inner {
+         draft.rgb = [color.r(), color.g(), color.b()];
+diff --git a/crates/ui-egui/src/widgets/premiere_color.rs b/crates/ui-egui/src/widgets/premiere_color.rs
+new file mode 100644
+index 0000000..c4367cc
+--- /dev/null
++++ b/crates/ui-egui/src/widgets/premiere_color.rs
+@@ -0,0 +1,596 @@
++//! Premiere-style color picker. It has a 2D field with a vertical strip on its right; the radio
++//! buttons choose which component (H, S, B, R, G or B) the strip controls, and the field shows the
++//! other two. Next to them are new/original swatches, HSB and RGB fields, HSL and YUV fields, and
++//! a hex box. Values increase downward in the field and the strip, as in Premiere: with H
++//! selected, the field runs from black at the top to the full color at the bottom right, and
++//! the strip runs red, yellow, green, cyan, blue, magenta, red from the top.
++//!
++//! Drop-in replacement for the `egui::color_picker` calls FilmCraft uses (same signatures and
++//! return values). HSB, HSL and YUV are computed on the sRGB values, as in Premiere; YUV is
++//! BT.601 studio range with signed U and V.
++use egui::{
++    Color32, DragValue, Id, Mesh, Popup, PopupCloseBehavior, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
++    vec2,
++};
++
++pub use egui::color_picker::Alpha;
++
++const FIELD: f32 = 210.0;
++const STRIP: f32 = 18.0;
++const GRID: usize = 32;
++/// Premiere's blue "hot text" numbers.
++const HOT: Color32 = Color32::from_rgb(0x4d, 0x9b, 0xf0);
++
++/// The component the strip controls.
++#[derive(Clone, Copy, PartialEq, Eq, Default)]
++enum Mode {
++    #[default]
++    Hue,
++    Sat,
++    Bri,
++    Red,
++    Green,
++    Blue,
++}
++
++#[derive(Clone, Default)]
++struct State {
++    /// hue, saturation, brightness, all 0..=1
++    h: f32,
++    s: f32,
++    v: f32,
++    /// alpha 0..=1
++    a: f32,
++    /// the color this state last produced (unmultiplied sRGBA), to keep the hue while gray
++    last: Option<[u8; 4]>,
++    /// the color when the picker opened (clicking the lower swatch returns to it)
++    original: Option<[u8; 4]>,
++    /// pass number this picker was last drawn in
++    seen: u64,
++    hex: Option<String>,
++}
++
++fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
++    let h6 = h.rem_euclid(1.0) * 6.0;
++    let i = h6.floor() as i32 % 6;
++    let f = h6 - h6.floor();
++    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
++    match i {
++        0 => [v, t, p],
++        1 => [q, v, p],
++        2 => [p, v, t],
++        3 => [p, q, v],
++        4 => [t, p, v],
++        _ => [v, p, q],
++    }
++}
++
++fn rgb_to_hsv([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
++    let max = r.max(g).max(b);
++    let min = r.min(g).min(b);
++    let d = max - min;
++    let h = if d <= 0.0 {
++        0.0
++    } else if max == r {
++        ((g - b) / d).rem_euclid(6.0) / 6.0
++    } else if max == g {
++        ((b - r) / d + 2.0) / 6.0
++    } else {
++        ((r - g) / d + 4.0) / 6.0
++    };
++    let s = if max <= 0.0 { 0.0 } else { d / max };
++    (h, s, max)
++}
++
++/// HSL saturation and lightness (0..=1) of an sRGB color.
++fn hsl_sl([r, g, b]: [f32; 3]) -> (f32, f32) {
++    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
++    let l = (max + min) / 2.0;
++    let d = max - min;
++    let s = if d <= 0.0 { 0.0 } else { d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6) };
++    (s.clamp(0.0, 1.0), l)
++}
++
++fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
++    let v = l + s * l.min(1.0 - l);
++    let sv = if v <= 0.0 { 0.0 } else { 2.0 * (1.0 - l / v) };
++    hsv_to_rgb(h, sv, v)
++}
++
++/// BT.601 studio-range Y (16..235) and signed U, V (±112).
++fn yuv([r, g, b]: [f32; 3]) -> [f32; 3] {
++    [
++        16.0 + 65.481 * r + 128.553 * g + 24.966 * b,
++        -37.797 * r - 74.203 * g + 112.0 * b,
++        112.0 * r - 93.786 * g - 18.214 * b,
++    ]
++}
++
++fn yuv_to_rgb([y, u, v]: [f32; 3]) -> [f32; 3] {
++    let (l, pb, pr) = ((y - 16.0) / 219.0, u / 224.0, v / 224.0);
++    [l + 1.402 * pr, l - 0.344_136 * pb - 0.714_136 * pr, l + 1.772 * pb].map(|c| c.clamp(0.0, 1.0))
++}
++
++fn to_u8(x: f32) -> u8 {
++    (x.clamp(0.0, 1.0) * 255.0).round() as u8
++}
++
++fn rgb_u8([r, g, b]: [f32; 3]) -> [u8; 3] {
++    [to_u8(r), to_u8(g), to_u8(b)]
++}
++
++fn c32(rgb: [f32; 3]) -> Color32 {
++    let [r, g, b] = rgb_u8(rgb);
++    Color32::from_rgb(r, g, b)
++}
++
++impl State {
++    fn rgb(&self) -> [f32; 3] {
++        hsv_to_rgb(self.h, self.s, self.v)
++    }
++
++    /// Set from an RGB color, keeping hue/saturation where it alone does not define them.
++    fn set_rgb(&mut self, rgb: [f32; 3]) {
++        let (h, s, v) = rgb_to_hsv(rgb);
++        if v > 0.0 {
++            if s > 0.0 {
++                self.h = h;
++            }
++            self.s = s;
++        }
++        self.v = v;
++    }
++
++    /// Bring the state in line with the caller's color unless it is the color we produced.
++    fn sync(&mut self, rgba: [u8; 4]) {
++        if self.last == Some(rgba) {
++            return;
++        }
++        let [r, g, b, a] = rgba;
++        self.set_rgb([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]);
++        self.a = a as f32 / 255.0;
++        self.last = Some(rgba);
++        self.hex = None;
++    }
++
++    fn rgba(&self) -> [u8; 4] {
++        let [r, g, b] = rgb_u8(self.rgb());
++        [r, g, b, to_u8(self.a)]
++    }
++
++    /// (strip, x, y) of the current color in `mode`.
++    fn coords(&self, mode: Mode) -> (f32, f32, f32) {
++        let [r, g, b] = self.rgb();
++        match mode {
++            Mode::Hue => (self.h, self.s, self.v),
++            Mode::Sat => (self.s, self.h, self.v),
++            Mode::Bri => (self.v, self.h, self.s),
++            Mode::Red => (r, b, g),
++            Mode::Green => (g, b, r),
++            Mode::Blue => (b, r, g),
++        }
++    }
++
++    fn set_coords(&mut self, mode: Mode, strip: f32, x: f32, y: f32) {
++        let hue = |t: f32| t.clamp(0.0, 0.9999);
++        match mode {
++            Mode::Hue => (self.h, self.s, self.v) = (hue(strip), x, y),
++            Mode::Sat => (self.s, self.h, self.v) = (strip, hue(x), y),
++            Mode::Bri => (self.v, self.h, self.s) = (strip, hue(x), y),
++            _ => self.set_rgb(color_at(mode, strip, x, y)),
++        }
++    }
++}
++
++/// The color at (strip, x, y) in `mode`.
++fn color_at(mode: Mode, strip: f32, x: f32, y: f32) -> [f32; 3] {
++    match mode {
++        Mode::Hue => hsv_to_rgb(strip, x, y),
++        Mode::Sat => hsv_to_rgb(x, strip, y),
++        Mode::Bri => hsv_to_rgb(x, y, strip),
++        Mode::Red => [strip, y, x],
++        Mode::Green => [y, strip, x],
++        Mode::Blue => [x, y, strip],
++    }
++}
++
++fn mode_id() -> Id {
++    Id::unique("premiere_color_mode")
++}
++
++/// The 2D field: x to the right, y downward.
++fn field(ui: &mut Ui, st: &mut State, mode: Mode) -> Response {
++    let (rect, resp) = ui.allocate_exact_size(vec2(FIELD, FIELD), Sense::click_and_drag());
++    let (strip, mut x, mut y) = st.coords(mode);
++    if let Some(p) = resp.interact_pointer_pos() {
++        x = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
++        y = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
++        st.set_coords(mode, strip, x, y);
++        st.hex = None;
++    }
++    if ui.is_rect_visible(rect) {
++        let mut mesh = Mesh::default();
++        mesh.reserve_vertices((GRID + 1) * (GRID + 1));
++        for yi in 0..=GRID {
++            for xi in 0..=GRID {
++                let (fx, fy) = (xi as f32 / GRID as f32, yi as f32 / GRID as f32);
++                let p = pos2(rect.left() + fx * rect.width(), rect.top() + fy * rect.height());
++                mesh.colored_vertex(p, c32(color_at(mode, strip, fx, fy)));
++            }
++        }
++        let w = (GRID + 1) as u32;
++        for yi in 0..GRID as u32 {
++            for xi in 0..GRID as u32 {
++                let i = yi * w + xi;
++                mesh.add_triangle(i, i + 1, i + w);
++                mesh.add_triangle(i + 1, i + w + 1, i + w);
++            }
++        }
++        let painter = ui.painter_at(rect.expand(8.0));
++        painter.add(Shape::mesh(mesh));
++        painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_gray(70)), StrokeKind::Outside);
++        let c = pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height());
++        let [r, g, b] = st.rgb();
++        let ring = if 0.299 * r + 0.587 * g + 0.114 * b > 0.6 { Color32::BLACK } else { Color32::WHITE };
++        painter.circle_stroke(c, 5.0, Stroke::new(1.5, ring));
++    }
++    resp
++}
++
++/// The vertical strip, value increasing downward, with chevrons on both sides.
++fn strip(ui: &mut Ui, st: &mut State, mode: Mode) -> Response {
++    let (rect, resp) = ui.allocate_exact_size(vec2(STRIP + 20.0, FIELD), Sense::click_and_drag());
++    let bar = Rect::from_min_size(pos2(rect.left() + 10.0, rect.top()), vec2(STRIP, FIELD));
++    let (mut t, x, y) = st.coords(mode);
++    if let Some(p) = resp.interact_pointer_pos() {
++        t = ((p.y - bar.top()) / bar.height()).clamp(0.0, 1.0);
++        st.set_coords(mode, t, x, y);
++        st.hex = None;
++    }
++    if ui.is_rect_visible(rect) {
++        // with H selected the strip shows pure hues; otherwise it shows the colors it would pick
++        let at = |k: f32| if mode == Mode::Hue { hsv_to_rgb(k, 1.0, 1.0) } else { color_at(mode, k, x, y) };
++        let mut mesh = Mesh::default();
++        for k in 0..=GRID {
++            let f = k as f32 / GRID as f32;
++            let col = c32(at(f));
++            let yy = bar.top() + f * bar.height();
++            mesh.colored_vertex(pos2(bar.left(), yy), col);
++            mesh.colored_vertex(pos2(bar.right(), yy), col);
++        }
++        for k in 0..GRID as u32 {
++            let i = k * 2;
++            mesh.add_triangle(i, i + 1, i + 2);
++            mesh.add_triangle(i + 1, i + 3, i + 2);
++        }
++        let painter = ui.painter_at(rect);
++        painter.add(Shape::mesh(mesh));
++        painter.rect_stroke(bar, 0.0, Stroke::new(1.0, Color32::from_gray(70)), StrokeKind::Outside);
++        let yy = bar.top() + t * bar.height();
++        let stroke = Stroke::new(1.5, ui.visuals().strong_text_color());
++        let (l, r) = (bar.left() - 3.0, bar.right() + 3.0);
++        painter.line(vec![pos2(l - 5.0, yy - 5.0), pos2(l, yy), pos2(l - 5.0, yy + 5.0)], stroke);
++        painter.line(vec![pos2(r + 5.0, yy - 5.0), pos2(r, yy), pos2(r + 5.0, yy + 5.0)], stroke);
++    }
++    resp
++}
++
++/// New (top) / original (bottom) swatches. Returns true when the original was clicked.
++fn swatches(ui: &mut Ui, st: &State) -> bool {
++    let (rect, _) = ui.allocate_exact_size(vec2(96.0, 108.0), Sense::hover());
++    let top = Rect::from_min_max(rect.min, pos2(rect.right(), rect.center().y));
++    let bottom = Rect::from_min_max(pos2(rect.left(), rect.center().y), rect.max);
++    let new = st.rgba();
++    let old = st.original.unwrap_or(new);
++    let resp = ui.interact(bottom, ui.scope_id().with("original"), Sense::click()).on_hover_text("Original color (click to restore)");
++    let p = ui.painter();
++    p.rect_filled(top, 0.0, Color32::from_rgb(new[0], new[1], new[2]));
++    p.rect_filled(bottom, 0.0, Color32::from_rgb(old[0], old[1], old[2]));
++    p.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_gray(70)), StrokeKind::Outside);
++    resp.clicked()
++}
++
++/// Blue, borderless "hot text" number that is dragged or clicked to type.
++fn hot(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, speed: f64) -> bool {
++    ui.scope(|ui| {
++        hot_style(ui);
++        ui.add(DragValue::new(value).range(range).speed(speed).fixed_decimals(0)).changed()
++    })
++    .inner
++}
++
++fn hot_style(ui: &mut Ui) {
++    let v = &mut ui.style_mut().visuals.widgets;
++    for w in [&mut v.inactive, &mut v.hovered] {
++        w.weak_bg_fill = Color32::TRANSPARENT;
++        w.bg_fill = Color32::TRANSPARENT;
++        w.bg_stroke = Stroke::NONE;
++        w.fg_stroke.color = HOT;
++    }
++    v.hovered.fg_stroke.color = Color32::from_rgb(0x7d, 0xb8, 0xff);
++    ui.visuals_mut().override_text_color = Some(HOT);
++    ui.spacing_mut().interact_size.x = 34.0;
++}
++
++fn fields(ui: &mut Ui, st: &mut State, alpha: Alpha) {
++    let mut mode: Mode = ui.ctx().data_mut(|d| d.get_temp(mode_id())).unwrap_or_default();
++    let mode_before = mode;
++    let rgb = st.rgb();
++    let (hs, hl) = hsl_sl(rgb);
++    let yuv = yuv(rgb);
++    let mut changed_rgb: Option<[f32; 3]> = None;
++
++    egui::Grid::new(ui.scope_id().with("fields")).num_columns(6).spacing([4.0, 6.0]).show(ui, |ui| {
++        let rgb255 = rgb.map(|c| (c * 255.0).round());
++        let mut row = |ui: &mut Ui, m: Mode, label: &str, unit: &str, val: f32, max: f32| -> Option<f32> {
++            ui.radio_value(&mut mode, m, "");
++            ui.label(label);
++            let mut v = val;
++            let ch = hot(ui, &mut v, 0.0..=max, if max > 200.0 { 1.0 } else { 0.5 });
++            ui.label(unit);
++            ch.then_some(v)
++        };
++        // H | H
++        if let Some(h) = row(ui, Mode::Hue, "H:", "°", (st.h * 360.0 + 1e-3).floor(), 360.0) {
++            st.h = (h / 360.0).clamp(0.0, 0.9999);
++        }
++        ui.label("H:");
++        let mut h2 = (st.h * 360.0 + 1e-3).floor();
++        if hot(ui, &mut h2, 0.0..=360.0, 1.0) {
++            st.h = (h2 / 360.0).clamp(0.0, 0.9999);
++        }
++        ui.label("°");
++        ui.end_row();
++        // S | S (HSL)
++        if let Some(s) = row(ui, Mode::Sat, "S:", "%", (st.s * 100.0).round(), 100.0) {
++            st.s = s / 100.0;
++        }
++        ui.label("S:");
++        let mut s2 = (hs * 100.0).round();
++        if hot(ui, &mut s2, 0.0..=100.0, 0.5) {
++            changed_rgb = Some(hsl_to_rgb(st.h, s2 / 100.0, hl));
++        }
++        ui.label("%");
++        ui.end_row();
++        // B | L
++        if let Some(v) = row(ui, Mode::Bri, "B:", "%", (st.v * 100.0).round(), 100.0) {
++            st.v = v / 100.0;
++        }
++        ui.label("L:");
++        let mut l2 = (hl * 100.0).round();
++        if hot(ui, &mut l2, 0.0..=100.0, 0.5) {
++            changed_rgb = Some(hsl_to_rgb(st.h, hs, l2 / 100.0));
++        }
++        ui.label("%");
++        ui.end_row();
++        // R | Y, G | U, B | V
++        let yuv_names = ["Y:", "U:", "V:"];
++        let yuv_ranges = [0.0..=255.0, -128.0..=127.0, -128.0..=127.0];
++        for (i, (m, name)) in [(Mode::Red, "R:"), (Mode::Green, "G:"), (Mode::Blue, "B:")].into_iter().enumerate() {
++            if let Some(c) = row(ui, m, name, "", rgb255[i], 255.0) {
++                let mut new = rgb;
++                new[i] = c / 255.0;
++                changed_rgb = Some(new);
++            }
++            ui.label(yuv_names[i]);
++            let mut y = yuv[i].round();
++            if hot(ui, &mut y, yuv_ranges[i].clone(), 1.0) {
++                let mut new = yuv;
++                new[i] = y;
++                changed_rgb = Some(yuv_to_rgb(new));
++            }
++            ui.label("");
++            ui.end_row();
++        }
++        if alpha != Alpha::Opaque {
++            ui.label("");
++            ui.label("A:");
++            let mut a = (st.a * 100.0).round();
++            if hot(ui, &mut a, 0.0..=100.0, 0.5) {
++                st.a = a / 100.0;
++            }
++            ui.label("%");
++            ui.end_row();
++        }
++    });
++    if let Some(rgb) = changed_rgb {
++        st.set_rgb(rgb);
++        st.hex = None;
++    }
++    if mode != mode_before {
++        ui.ctx().data_mut(|d| d.insert_temp(mode_id(), mode));
++    }
++
++    ui.add_space(4.0);
++    ui.horizontal(|ui| {
++        ui.label("#");
++        let current = {
++            let [r, g, b] = rgb_u8(st.rgb());
++            format!("{r:02X}{g:02X}{b:02X}")
++        };
++        let mut text = st.hex.clone().unwrap_or_else(|| current.clone());
++        let resp = ui.add(egui::TextEdit::singleline(&mut text).desired_width(72.0).char_limit(7).font(egui::TextStyle::Monospace));
++        if resp.has_focus() || resp.changed() {
++            let digits = text.trim().trim_start_matches('#');
++            if digits.len() == 6 && let Ok(n) = u32::from_str_radix(digits, 16) {
++                st.set_rgb([(n >> 16) as u8, (n >> 8) as u8, n as u8].map(|c| c as f32 / 255.0));
++            }
++            st.hex = Some(text);
++        } else {
++            st.hex = None;
++        }
++    });
++}
++
++/// The whole picker for an unmultiplied sRGBA color. Returns true on change.
++fn picker(ui: &mut Ui, id: Id, rgba: &mut [u8; 4], alpha: Alpha) -> bool {
++    let pass = ui.ctx().cumulative_pass_nr();
++    let mut st: State = ui.ctx().data_mut(|d| d.get_temp(id)).unwrap_or_default();
++    if st.seen + 2 < pass {
++        // not drawn last frame: a fresh opening
++        st.original = None;
++        st.last = None;
++        st.hex = None;
++    }
++    st.seen = pass;
++    if alpha == Alpha::Opaque {
++        rgba[3] = 255;
++    }
++    st.sync(*rgba);
++    if st.original.is_none() {
++        st.original = Some(*rgba);
++    }
++    let mode: Mode = ui.ctx().data_mut(|d| d.get_temp(mode_id())).unwrap_or_default();
++    ui.push_id(id, |ui| {
++        ui.horizontal_top(|ui| {
++            ui.spacing_mut().item_spacing.x = 2.0;
++            field(ui, &mut st, mode);
++            strip(ui, &mut st, mode);
++            ui.add_space(10.0);
++            ui.vertical(|ui| {
++                ui.spacing_mut().item_spacing.x = 4.0;
++                if swatches(ui, &st) && let Some(o) = st.original {
++                    st.set_rgb([o[0], o[1], o[2]].map(|c| c as f32 / 255.0));
++                    st.a = o[3] as f32 / 255.0;
++                    st.hex = None;
++                }
++                ui.add_space(8.0);
++                fields(ui, &mut st, alpha);
++            });
++        });
++    });
++    let mut out = st.rgba();
++    if alpha == Alpha::Opaque {
++        out[3] = 255;
++    }
++    let changed = out != *rgba;
++    *rgba = out;
++    st.last = Some(out);
++    ui.ctx().data_mut(|d| d.insert_temp(id, st));
++    changed
++}
++
++/// Inline picker (same contract as `egui::color_picker::color_picker_color32`).
++pub fn color_picker_color32(ui: &mut Ui, srgba: &mut Color32, alpha: Alpha) -> bool {
++    let id = ui.scope_id().with("premiere_color");
++    let mut rgba = srgba.to_srgba_unmultiplied();
++    let changed = picker(ui, id, &mut rgba, alpha);
++    if changed {
++        *srgba = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
++    }
++    changed
++}
++
++fn swatch_button(ui: &mut Ui, rgba: [u8; 4], open: bool) -> Response {
++    let size = ui.spacing().interact_size;
++    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
++    if ui.is_rect_visible(rect) {
++        let visuals = if open { &ui.visuals().widgets.open } else { ui.style().interact(&resp) };
++        let rect = rect.expand(visuals.expansion);
++        let p = ui.painter();
++        let [r, g, b, a] = rgba;
++        if a < 255 {
++            // simple checkerboard behind translucent colors
++            let half = Rect::from_min_max(rect.min, pos2(rect.center().x, rect.max.y));
++            p.rect_filled(rect, visuals.corner_radius, Color32::from_gray(200));
++            p.rect_filled(half, 0.0, Color32::from_gray(120));
++        }
++        p.rect_filled(rect.shrink(1.0), visuals.corner_radius, Color32::from_rgba_unmultiplied(r, g, b, a));
++        p.rect_stroke(rect, visuals.corner_radius, (1.0, visuals.bg_fill), StrokeKind::Inside);
++    }
++    resp
++}
++
++/// Swatch button that opens the picker in a popup (same contract as
++/// `egui::color_picker::color_edit_button_srgba`).
++pub fn color_edit_button_srgba(ui: &mut Ui, srgba: &mut Color32, alpha: Alpha) -> Response {
++    let popup_id = ui.auto_id_with("premiere_color_popup");
++    let open = Popup::is_id_open(ui.ctx(), popup_id);
++    let mut rgba = srgba.to_srgba_unmultiplied();
++    if alpha == Alpha::Opaque {
++        rgba[3] = 255;
++    }
++    let mut response = swatch_button(ui, rgba, open);
++    if ui.style().explanation_tooltips {
++        response = response.on_hover_text("Click to edit color");
++    }
++    let mut changed = false;
++    Popup::menu(&response).id(popup_id).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
++        changed = picker(ui, popup_id.with("picker"), &mut rgba, alpha);
++    });
++    if changed {
++        *srgba = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
++        response.mark_changed();
++    }
++    response
++}
++
++/// Opaque sRGB variant (same contract as `egui::color_picker::color_edit_button_srgb`).
++pub fn color_edit_button_srgb(ui: &mut Ui, srgb: &mut [u8; 3]) -> Response {
++    let mut c = Color32::from_rgb(srgb[0], srgb[1], srgb[2]);
++    let response = color_edit_button_srgba(ui, &mut c, Alpha::Opaque);
++    *srgb = [c.r(), c.g(), c.b()];
++    response
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn f(rgb: [u8; 3]) -> [f32; 3] {
++        rgb.map(|c| c as f32 / 255.0)
++    }
++
++    #[test]
++    fn hsv_round_trips_srgb_bytes() {
++        for rgb in [[0, 0, 0], [255, 255, 255], [114, 154, 204], [166, 144, 224], [255, 0, 0], [12, 171, 205]] {
++            let (h, s, v) = rgb_to_hsv(f(rgb));
++            assert_eq!(rgb_u8(hsv_to_rgb(h, s, v)), rgb, "{rgb:?}");
++        }
++    }
++
++    #[test]
++    fn matches_premiere_readouts() {
++        // Premiere shows 24FF00 as H 111 S 100 B 100, HSL 111/100/50, YUV 153/-80/-79
++        let c = f([0x24, 0xff, 0x00]);
++        let (h, s, v) = rgb_to_hsv(c);
++        // Premiere truncates the hue
++        assert_eq!(((h * 360.0 + 1e-3).floor(), (s * 100.0).round(), (v * 100.0).round()), (111.0, 100.0, 100.0));
++        let (hs, hl) = hsl_sl(c);
++        assert_eq!(((hs * 100.0).round(), (hl * 100.0).round()), (100.0, 50.0));
++        let [y, u, vv] = yuv(c);
++        assert!((y - 153.0).abs() < 1.0 && (u + 80.0).abs() < 1.0 && (vv + 79.0).abs() < 1.5, "{y} {u} {vv}");
++        assert_eq!(rgb_u8(yuv_to_rgb(yuv(c))), [0x24, 0xff, 0x00]);
++        assert_eq!(rgb_u8(hsl_to_rgb(h, hs, hl)), [0x24, 0xff, 0x00]);
++    }
++
++    #[test]
++    fn every_mode_round_trips_through_its_coordinates() {
++        for mode in [Mode::Hue, Mode::Sat, Mode::Bri, Mode::Red, Mode::Green, Mode::Blue] {
++            let mut st = State::default();
++            st.set_rgb(f([200, 120, 40]));
++            let (t, x, y) = st.coords(mode);
++            assert_eq!(rgb_u8(color_at(mode, t, x, y)), [200, 120, 40]);
++            st.set_coords(mode, t, x, y);
++            assert_eq!(rgb_u8(st.rgb()), [200, 120, 40]);
++        }
++    }
++
++    #[test]
++    fn hue_mode_field_is_dark_at_top_and_full_color_bottom_right() {
++        assert_eq!(rgb_u8(color_at(Mode::Hue, 0.0, 1.0, 0.0)), [0, 0, 0]);
++        assert_eq!(rgb_u8(color_at(Mode::Hue, 0.0, 0.0, 1.0)), [255, 255, 255]);
++        assert_eq!(rgb_u8(color_at(Mode::Hue, 0.0, 1.0, 1.0)), [255, 0, 0]);
++        // strip: red, then yellow a sixth of the way down
++        assert_eq!(rgb_u8(hsv_to_rgb(1.0 / 6.0, 1.0, 1.0)), [255, 255, 0]);
++    }
++
++    #[test]
++    fn gray_keeps_hue() {
++        let mut st = State { h: 0.5, s: 0.8, v: 0.8, a: 1.0, ..Default::default() };
++        st.sync([0, 0, 0, 255]);
++        assert_eq!((st.h, st.s, st.v), (0.5, 0.8, 0.0));
++        st.sync([128, 128, 128, 255]);
++        assert_eq!(st.h, 0.5);
++    }
++}
