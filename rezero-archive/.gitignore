@@ -1,4 +1,3 @@
-site/
 state.json
 __pycache__/
 *.log
