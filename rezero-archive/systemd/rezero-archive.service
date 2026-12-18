@@ -1,0 +1,9 @@
+[Unit]
+Description=Update local Re:Zero (Eminent Translations) mirror
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/tmk/software/rezero-archive
+ExecStart=/usr/bin/python3 -I /home/tmk/software/rezero-archive/update.py
