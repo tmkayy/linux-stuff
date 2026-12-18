@@ -31,7 +31,7 @@ Python 3 (standard library only) and git.
 
 ```bash
 mkdir -p ~/software/rezero-archive
-cp update.py ~/software/rezero-archive/
+cp update.py offline.js ~/software/rezero-archive/
 git -C ~/software/rezero-archive init
 python3 ~/software/rezero-archive/update.py   # first clone, ~5 min
 ```
@@ -54,7 +54,7 @@ Open `~/software/rezero-archive/site/index.html` in a browser.
 systemctl --user start rezero-archive.service           # update now
 journalctl --user -u rezero-archive.service -n 20       # recent logs
 python3 update.py --full        # re-download every page
-python3 update.py --reprocess   # re-apply image rewriting to saved pages
+python3 update.py --reprocess   # re-apply image rewriting and offline.js to saved pages
 ```
 
 To mirror a different series, change `SERIES` at the top of `update.py` to

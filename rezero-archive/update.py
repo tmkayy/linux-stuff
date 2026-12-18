@@ -78,9 +78,27 @@ def save_asset(path):
     return dest
 
 
+OFFLINE_JS = "offline.js"  # small replacement for the stripped controls (filters, jumps, search)
+
+
+def install_offline_js():
+    src = ROOT / OFFLINE_JS
+    if src.exists():
+        (OUT / OFFLINE_JS).write_bytes(src.read_bytes())
+
+
+def add_offline_js(html, page_file):
+    if f'/{OFFLINE_JS}"' in html or f'"{OFFLINE_JS}"' in html:
+        return html
+    tag = f'<script src="{rel(page_file, OUT / OFFLINE_JS)}" defer></script>'
+    i = html.rfind("</body>")
+    return html[:i] + tag + html[i:] if i >= 0 else html + tag
+
+
 def process(html, page_file):
     # Strip JS: the server-rendered text is complete, and hydration breaks offline.
-    html = SCRIPT_RE.sub("", html)
+    # offline.js then restores the interactive controls.
+    html = add_offline_js(SCRIPT_RE.sub("", html), page_file)
 
     def asset(m):
         dest = save_asset(m.group(2))
@@ -161,13 +179,13 @@ def localize_images(html, page_file):
 
 
 def reprocess_local():
-    """Apply image localization to already-saved pages without refetching them."""
+    """Apply image localization and offline.js to already-saved pages without refetching them."""
     pages = list(OUT.rglob("index.html"))
     for i, page in enumerate(pages, 1):
         if "img" in page.relative_to(OUT).parts[:1]:
             continue
         old = page.read_text("utf-8")
-        new = localize_images(old, page)
+        new = add_offline_js(localize_images(old, page), page)
         if new != old:
             page.write_text(new, "utf-8")
         if i % 20 == 0:
@@ -185,6 +203,7 @@ def fix_css_urls():
 def main():
     full = "--full" in sys.argv
     if "--reprocess" in sys.argv:
+        install_offline_js()
         reprocess_local()
         subprocess.run(["git", "-C", str(ROOT), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(ROOT), "commit", "-q", "-m", "Localize images"], check=False)
@@ -224,6 +243,7 @@ def main():
         state[url] = {"lastmod": wanted.get(url, ""), "sha": digest}
         log(f"[{i}/{len(todo)}]", url[len(SITE):])
     fix_css_urls()
+    install_offline_js()
 
     # Removed upstream? keep the local copy, just note it.
     gone = [u for u in state if u not in wanted and u != idx]
