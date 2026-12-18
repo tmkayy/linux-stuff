@@ -13,6 +13,16 @@ automatically when chapters are added or edited.
   are kept, and keeps chapters that disappear from the site.
 - Waits 1.5 s between requests and sends an honest user agent.
 
+## Hosted copy
+
+The mirror is also published at
+<https://tmkayy.github.io/linux-stuff/>. A GitHub Actions workflow
+(`.github/workflows/rezero-archive.yml` in the parent repo) runs `update.py`
+every 6 hours, commits any new chapters, and redeploys the `site/` folder to
+GitHub Pages. `update.py` can be run manually via the workflow's
+"Run workflow" button. The local systemd timer below is optional if you use
+the hosted copy; running both is fine, but only the Actions run publishes.
+
 ## Requirements
 
 Python 3 (standard library only) and git.
