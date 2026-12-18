@@ -13,9 +13,6 @@ automatically when chapters are added or edited.
   are kept, and keeps chapters that disappear from the site.
 - Waits 1.5 s between requests and sends an honest user agent.
 
-The downloaded pages are for your own offline reading: don't re-host them.
-`site/` and `state.json` are git-ignored here for that reason.
-
 ## Requirements
 
 Python 3 (standard library only) and git.
