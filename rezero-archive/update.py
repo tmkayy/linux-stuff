@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 
 SITE = "https://eminenttranslations.com"
-SERIES = "rezero-starting-life-in-another-world-wn"
+SERIES = "rezero-starting-life-in-another-world"
 DELAY = 1.5  # seconds between requests: be gentle with a small fan site
 UA = "personal-archive/1.0 (single-series offline mirror)"
 

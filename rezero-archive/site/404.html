@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Page not found</title>
+<script>
+// The series slug lost its "-wn" suffix upstream on 2026-12-26; forward old links.
+var p = location.pathname.replace("/rezero-starting-life-in-another-world-wn", "/rezero-starting-life-in-another-world");
+if (p !== location.pathname) location.replace(p + location.search + location.hash);
+</script>
+<p>Page not found. <a href="/linux-stuff/">Open the Re:Zero archive</a></p>
