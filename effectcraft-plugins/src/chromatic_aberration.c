@@ -14,15 +14,10 @@
  *   Vignetting darkens towards the edges. Limiter keeps the fringes inside the frame (edge
  *   pixels are repeated instead of going transparent) and clamps colours to 0..1.
  *
- * No imports, no libc: build with
- *   clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export-dynamic \
- *         -o chromatic_aberration.wasm chromatic_aberration.c
+ * No imports, no libc: build with build.sh (WebAssembly) or build-native.sh.
  */
 
-typedef unsigned int u32;
-typedef unsigned long usize;
-
-#define EXPORT(n) __attribute__((export_name(#n)))
+#include "common.h"
 
 static const char MANIFEST[] =
 	"{\"api\":2,\"id\":\"org.local.chromatic-aberration\",\"name\":\"Chromatic Aberration\","
@@ -55,46 +50,6 @@ enum {
 	P_LIMITER,
 	P_COUNT
 };
-
-/* ---------------------------------------------------------------- memory */
-
-extern unsigned char __heap_base;
-static u32 io_cap = 0;
-static u32 sp = 0;
-
-static u32 align16(u32 x) { return (x + 15u) & ~15u; }
-static u32 heap_start(void) { return align16((u32)(usize)&__heap_base); }
-
-static int ensure_mem(u32 end) {
-	u32 have_pages = (u32)__builtin_wasm_memory_size(0);
-	u32 need_pages = (end + 65535u) / 65536u;
-	if (need_pages <= have_pages) return 1;
-	return __builtin_wasm_memory_grow(0, need_pages - have_pages) != (usize)-1;
-}
-
-EXPORT(ec_alloc) int ec_alloc(int bytes) {
-	u32 base = heap_start();
-	u32 b = bytes > 0 ? align16((u32)bytes) : 16u;
-	if (b > io_cap) {
-		if (!ensure_mem(base + b)) return 0;
-		io_cap = b;
-	}
-	return (int)base;
-}
-
-static void scratch_reset(void) { sp = align16(heap_start() + io_cap); }
-
-static void *scratch(u32 bytes) {
-	u32 p = sp;
-	u32 end = p + align16(bytes);
-	if (end < p || end > 0x40000000u || !ensure_mem(end)) return 0;
-	sp = end;
-	return (void *)(usize)p;
-}
-
-EXPORT(ec_api_version) int ec_api_version(void) { return 1; }
-EXPORT(ec_manifest_ptr) int ec_manifest_ptr(void) { return (int)(usize)MANIFEST; }
-EXPORT(ec_manifest_len) int ec_manifest_len(void) { return (int)(sizeof(MANIFEST) - 1); }
 
 /* ---------------------------------------------------------------- math */
 
@@ -205,13 +160,7 @@ static inline void sample2(const Src *s, float x, float y, int c, float *val, fl
 #define LUT_MAX 3.0f
 #define MAX_TAPS 64
 
-EXPORT(ec_render)
-int ec_render(int pixels, int width, int height, int params, int nparams, double time, double scale) {
-	if (nparams < P_COUNT) return 1;
-	if (width <= 0 || height <= 0) return 0;
-	const double *p = (const double *)(usize)params;
-	float *px = (float *)(usize)pixels;
-	int w = width, h = height;
+static int render(float *px, int w, int h, const double *p, double time, double scale) {
 	usize n = (usize)w * h;
 	if (scale <= 0.0) scale = 1.0;
 
@@ -245,7 +194,7 @@ int ec_render(int pixels, int width, int height, int params, int nparams, double
 	if (amount <= 0.0 && vig_amt <= 0.0f) return 0;
 
 	scratch_reset();
-	float *src = (float *)scratch((u32)(n * 4 * sizeof(float)));
+	float *src = (float *)scratch(n * 4 * sizeof(float));
 	float *lut = (float *)scratch((LUT_N + 2) * sizeof(float));
 	if (!src || !lut) return 2;
 	for (usize i = 0; i < n * 4; i++) src[i] = px[i];
@@ -318,6 +267,7 @@ int ec_render(int pixels, int width, int height, int params, int nparams, double
 	float lut_scale = (float)LUT_N / LUT_MAX;
 	int pass_through = amount <= 0.0;
 
+#pragma omp parallel for schedule(dynamic, 8)
 	for (int y = 0; y < h; y++) {
 		float dy = (float)y + 0.5f - cy;
 		for (int x = 0; x < w; x++) {
@@ -377,3 +327,5 @@ int ec_render(int pixels, int width, int height, int params, int nparams, double
 	}
 	return 0;
 }
+
+PLUGIN(chromatic_aberration)

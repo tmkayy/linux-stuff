@@ -24,6 +24,35 @@ EffectCraft afterwards.
 
 EffectCraft updates don't remove them.
 
+### Faster: native plugins
+
+EffectCraft runs WebAssembly plugins in an interpreter, which is slow. The same plugins
+can also run as a native, multi-threaded helper program (needs `gcc`):
+
+```bash
+./install.sh --native
+```
+
+Milliseconds per frame for a 1000x1000 comp using Look Builder, Radiant Glow and Prism
+Flare (all effects in the comp included, EffectCraft 0.27.0, Ryzen with 16 threads):
+
+| Part of the comp | WebAssembly | Native |
+|---|---|---|
+| One Look Builder and one Radiant Glow | 612 | 71 |
+| Look Builder, Radiant Glow and Prism Flare | 1506 | 148 |
+
+The picture, the settings and your projects stay the same. What differs:
+
+- The helper is a normal program, not sandboxed like a WebAssembly plugin. EffectCraft
+  only starts helpers when `EFFECTCRAFT_HELPERS=1` is set, and that setting covers every
+  program in its `helpers` folder, not just this one.
+- `--native` adds a copy of EffectCraft's app menu entry to `~/.local/share/applications`
+  that sets it. When you start EffectCraft from a terminal, use
+  `EFFECTCRAFT_HELPERS=1 effectcraft`; without it the effects are missing.
+- It is compiled for the PC it is built on, so run `--native` again on another PC.
+
+Run `./install.sh` without `--native` to go back.
+
 ## Usage
 
 Find the plugins in the **Effects & Presets** panel by name, or in the category
@@ -86,6 +115,9 @@ changing it (needs Python 3 and `effectcraft-cli`):
 ./make_presets.py plugins/look_builder.wasm presets
 ```
 
+`build-native.sh` builds the native helper from the same files plus `src/helper.c`;
+`./install.sh --native` runs it for you.
+
 ## Uninstall
 
 ```bash
@@ -98,7 +130,7 @@ them. The sway is stored in the project, so it keeps working without the panel.
 
 ## Notes
 
-- They are slow at high resolutions, because EffectCraft interprets plugins instead
-  of compiling them. Expect a few seconds per 1080p frame.
-- The plugins were last tested with EffectCraft 0.26.0 and the panel with 0.27.0.
+- The WebAssembly plugins are slow at high resolutions; see
+  [native plugins](#faster-native-plugins).
+- The plugins and the panel were last tested with EffectCraft 0.27.0.
   If a later version changes its plugin format, the plugins have to be rebuilt.

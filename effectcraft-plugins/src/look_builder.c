@@ -16,15 +16,10 @@
  * wheels can tint a desaturated image), one per-channel tone look-up table (film response,
  * colour wheels, curves, contrast), grain and the Strength mix.
  *
- * No imports, no libc: build with
- *   clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export-dynamic \
- *         -o look_builder.wasm look_builder.c
+ * No imports, no libc: build with build.sh (WebAssembly) or build-native.sh.
  */
 
-typedef unsigned int u32;
-typedef unsigned long usize;
-
-#define EXPORT(n) __attribute__((export_name(#n)))
+#include "common.h"
 
 #define CB(id, name, grp, def) \
 	"{\"id\":\"" id "\",\"name\":\"" name "\",\"group\":\"" grp "\",\"type\":\"checkbox\",\"default\":" #def "},"
@@ -119,46 +114,6 @@ enum {
 	P_COUNT
 };
 
-/* ---------------------------------------------------------------- memory */
-
-extern unsigned char __heap_base;
-static u32 io_cap = 0;
-static u32 sp = 0;
-
-static u32 align16(u32 x) { return (x + 15u) & ~15u; }
-static u32 heap_start(void) { return align16((u32)(usize)&__heap_base); }
-
-static int ensure_mem(u32 end) {
-	u32 have_pages = (u32)__builtin_wasm_memory_size(0);
-	u32 need_pages = (end + 65535u) / 65536u;
-	if (need_pages <= have_pages) return 1;
-	return __builtin_wasm_memory_grow(0, need_pages - have_pages) != (usize)-1;
-}
-
-EXPORT(ec_alloc) int ec_alloc(int bytes) {
-	u32 base = heap_start();
-	u32 b = bytes > 0 ? align16((u32)bytes) : 16u;
-	if (b > io_cap) {
-		if (!ensure_mem(base + b)) return 0;
-		io_cap = b;
-	}
-	return (int)base;
-}
-
-static void scratch_reset(void) { sp = align16(heap_start() + io_cap); }
-
-static void *scratch(u32 bytes) {
-	u32 p = sp;
-	u32 end = p + align16(bytes);
-	if (end < p || end > 0x40000000u || !ensure_mem(end)) return 0;
-	sp = end;
-	return (void *)(usize)p;
-}
-
-EXPORT(ec_api_version) int ec_api_version(void) { return 1; }
-EXPORT(ec_manifest_ptr) int ec_manifest_ptr(void) { return (int)(usize)MANIFEST; }
-EXPORT(ec_manifest_len) int ec_manifest_len(void) { return (int)(sizeof(MANIFEST) - 1); }
-
 /* ---------------------------------------------------------------- math */
 
 #define PI 3.14159265358979f
@@ -221,6 +176,7 @@ static float hash01(u32 x) {
 /* one running-sum box blur of radius r along rows, 3 channels, src -> dst */
 static void box_rows(const float *src, float *dst, int w, int h, int r) {
 	float inv = 1.0f / (float)(2 * r + 1);
+#pragma omp parallel for schedule(static)
 	for (int y = 0; y < h; y++) {
 		const float *s = src + (usize)y * w * 3;
 		float *d = dst + (usize)y * w * 3;
@@ -244,6 +200,7 @@ static void box_rows(const float *src, float *dst, int w, int h, int r) {
 static void box_cols(const float *src, float *dst, int w, int h, int r) {
 	float inv = 1.0f / (float)(2 * r + 1);
 	usize st = (usize)w * 3;
+#pragma omp parallel for schedule(static, 16)
 	for (int x = 0; x < w; x++) {
 		const float *s = src + x * 3;
 		float *d = dst + x * 3;
@@ -264,20 +221,23 @@ static void box_cols(const float *src, float *dst, int w, int h, int r) {
 	}
 }
 
-/* bilinear read of a 3-channel buffer at buffer coords (pixel centres at +0.5), clamped */
-static float read3(const float *b, int w, int h, float x, float y, int c) {
-	x -= 0.5f; y -= 0.5f;
-	if (x < 0.0f) x = 0.0f;
-	if (y < 0.0f) y = 0.0f;
-	if (x > (float)(w - 1)) x = (float)(w - 1);
-	if (y > (float)(h - 1)) y = (float)(h - 1);
-	int x0 = (int)x, y0 = (int)y;
-	int x1 = x0 + 1 < w ? x0 + 1 : x0, y1 = y0 + 1 < h ? y0 + 1 : y0;
-	float fx = x - (float)x0, fy = y - (float)y0;
-	const float *r0 = b + (usize)y0 * w * 3, *r1 = b + (usize)y1 * w * 3;
-	float t0 = r0[x0 * 3 + c] + (r0[x1 * 3 + c] - r0[x0 * 3 + c]) * fx;
-	float t1 = r1[x0 * 3 + c] + (r1[x1 * 3 + c] - r1[x0 * 3 + c]) * fx;
-	return t0 + (t1 - t0) * fy;
+/* linear sampling along one axis: the two texels around c (pixel centres at +0.5, clamped),
+   as indices times `stride`, and the blend between them */
+typedef struct { int i0, i1; float f; } Tap;
+
+static Tap make_tap(float c, int n, int stride) {
+	c -= 0.5f;
+	if (c > (float)(n - 1)) c = (float)(n - 1);
+	if (c < 0.0f) c = 0.0f;
+	int i = (int)c;
+	Tap t = {i * stride, (i + 1 < n ? i + 1 : i) * stride, c - (float)i};
+	return t;
+}
+
+/* one row of the grain's random lattice */
+static void grain_row(float *out, int n, u32 seed, int iy) {
+	u32 k = (u32)iy * 0xd8163841u;
+	for (int i = 0; i < n; i++, k += 0x8da6b343u) out[i] = hash01(seed ^ k);
 }
 
 /* ---------------------------------------------------------------- tone LUT */
@@ -285,6 +245,14 @@ static float read3(const float *b, int w, int h, float x, float y, int c) {
 #define LUT_N 2048
 #define LUT_MAX 2.0f
 static float lut[3][LUT_N + 1];
+
+static inline float tone(const float *l, float v, float top, float slope) {
+	if (v <= 0.0f) return l[0];
+	if (v >= LUT_MAX) return top + (v - LUT_MAX) * slope;
+	float li = v * ((float)LUT_N / LUT_MAX);
+	int i = (int)li;
+	return l[i] + (l[i + 1] - l[i]) * (li - (float)i);
+}
 
 /* Catmull-Rom through 5 points at x = 0, .25, .5, .75, 1; linear beyond */
 static float curve5(const float *yv, float x) {
@@ -304,13 +272,7 @@ static float curve5(const float *yv, float x) {
 
 /* ---------------------------------------------------------------- render */
 
-EXPORT(ec_render)
-int ec_render(int pixels, int width, int height, int params, int nparams, double time, double scale) {
-	if (nparams < P_COUNT) return 1;
-	if (width <= 0 || height <= 0) return 0;
-	const double *p = (const double *)(usize)params;
-	float *px = (float *)(usize)pixels;
-	int w = width, h = height;
+static int render(float *px, int w, int h, const double *p, double time, double scale) {
 	usize n = (usize)w * h;
 	if (scale <= 0.0) scale = 1.0;
 
@@ -429,54 +391,62 @@ int ec_render(int pixels, int width, int height, int params, int nparams, double
 
 	/* --- pass 1: unpremultiply, Subject, gradient filter -> A (rgb) */
 	scratch_reset();
-	float *A = (float *)scratch((u32)(n * 3 * sizeof(float)));
+	float *A = (float *)scratch(n * 3 * sizeof(float));
 	if (!A) return 2;
+#pragma omp parallel for schedule(static)
 	for (int y = 0; y < h; y++) {
-		for (int x = 0; x < w; x++) {
-			usize i = (usize)y * w + x;
-			const float *o = px + i * 4;
+		const float *o = px + (usize)y * w * 4;
+		float *q = A + (usize)y * w * 3;
+		float gy = ((float)y + 0.5f - mcy) * gdy;
+		for (int x = 0; x < w; x++, o += 4, q += 3) {
 			float a = o[3];
-			float ia = a > 1e-6f ? 1.0f / a : 0.0f;
-			float r = o[0] * ia * subj[0], g = o[1] * ia * subj[1], b = o[2] * ia * subj[2];
+			if (a <= 1e-6f) { q[0] = q[1] = q[2] = 0.0f; continue; }
+			float r = o[0], g = o[1], b = o[2];
+			if (a != 1.0f) { float ia = 1.0f / a; r *= ia; g *= ia; b *= ia; }
+			r *= subj[0]; g *= subj[1]; b *= subj[2];
 			if (grad_on) {
-				float u = (((float)x + 0.5f - mcx) * gdx + ((float)y + 0.5f - mcy) * gdy) / hd - gpos;
+				float u = (((float)x + 0.5f - mcx) * gdx + gy) / hd - gpos;
 				float m = smoothstep(-gsoft, gsoft, u);
 				r *= 1.0f + m * (gmul[0] - 1.0f);
 				g *= 1.0f + m * (gmul[1] - 1.0f);
 				b *= 1.0f + m * (gmul[2] - 1.0f);
 			}
-			A[i * 3] = r; A[i * 3 + 1] = g; A[i * 3 + 2] = b;
+			q[0] = r; q[1] = g; q[2] = b;
 		}
 	}
 
 	/* --- Matte: diffusion at quarter resolution */
 	float *D = 0;
 	int lw = 0, lh = 0;
-	float diff_amt = 0.0f;
 	if (diff_on) {
 		lw = (w + 3) / 4; lh = (h + 3) / 4;
-		float *lo = (float *)scratch((u32)((usize)lw * lh * 3 * sizeof(float)));
-		float *tmp = (float *)scratch((u32)((usize)lw * lh * 3 * sizeof(float)));
+		float *lo = (float *)scratch((usize)lw * lh * 3 * sizeof(float));
+		float *tmp = (float *)scratch((usize)lw * lh * 3 * sizeof(float));
 		if (!lo || !tmp) return 2;
 		float hb = clampf((float)(p[P_DIFF_HL] / 100.0), 0.0f, 1.0f);
+		float amt = (float)(p[P_DIFF_AMT] / 100.0);
+#pragma omp parallel for schedule(static)
 		for (int ly = 0; ly < lh; ly++) {
-			for (int lx = 0; lx < lw; lx++) {
+			float *d = lo + (usize)ly * lw * 3;
+			int y0 = ly * 4, y1 = y0 + 4 < h ? y0 + 4 : h;
+			for (int lx = 0; lx < lw; lx++, d += 3) {
 				float s0 = 0, s1 = 0, s2 = 0;
-				int cnt = 0;
-				for (int j = 0; j < 4; j++) {
-					int y = ly * 4 + j;
-					if (y >= h) break;
-					for (int i = 0; i < 4; i++) {
-						int x = lx * 4 + i;
-						if (x >= w) break;
-						const float *q = A + ((usize)y * w + x) * 3;
-						float wgt = 1.0f + hb * (smoothstep(0.35f, 1.0f, luma(q[0], q[1], q[2])) - 1.0f);
+				int x0 = lx * 4, nx = x0 + 4 < w ? 4 : w - x0;
+				for (int y = y0; y < y1; y++) {
+					const float *q = A + ((usize)y * w + x0) * 3, *qe = q + nx * 3;
+					for (; q < qe; q += 3) {
+						float l = luma(q[0], q[1], q[2]), wgt = 1.0f;
+						if (l < 1.0f) {
+							wgt = 1.0f - hb;
+							if (l > 0.35f) {
+								float t = (l - 0.35f) * (1.0f / 0.65f);
+								wgt += hb * (t * t * (3.0f - 2.0f * t));
+							}
+						}
 						s0 += q[0] * wgt; s1 += q[1] * wgt; s2 += q[2] * wgt;
-						cnt++;
 					}
 				}
-				float ic = cnt ? 1.0f / (float)cnt : 0.0f;
-				float *d = lo + ((usize)ly * lw + lx) * 3;
+				float ic = amt / (float)((y1 - y0) * nx); /* the amount is applied here, once */
 				d[0] = s0 * ic; d[1] = s1 * ic; d[2] = s2 * ic;
 			}
 		}
@@ -487,7 +457,6 @@ int ec_render(int pixels, int width, int height, int params, int nparams, double
 			box_cols(tmp, lo, lw, lh, r);
 		}
 		D = lo;
-		diff_amt = (float)(p[P_DIFF_AMT] / 100.0);
 	}
 
 	/* --- Lens setup */
@@ -506,83 +475,149 @@ int ec_render(int pixels, int width, int height, int params, int nparams, double
 
 	float lut_scale = (float)LUT_N / LUT_MAX;
 
-	/* --- pass 2 */
-	for (int y = 0; y < h; y++) {
+	/* --- per-column tables */
+	Tap *dtap = 0, *rtap = 0, *btap = 0;
+	float *vx2 = 0, *gfx = 0;
+	int *gix = 0, gcells = 0;
+	if (D) {
+		if (!(dtap = (Tap *)scratch((usize)w * sizeof(Tap)))) return 2;
+		for (int x = 0; x < w; x++) dtap[x] = make_tap(((float)x + 0.5f) * 0.25f, lw, 3);
+	}
+	if (ca_on) {
+		rtap = (Tap *)scratch((usize)w * sizeof(Tap));
+		btap = (Tap *)scratch((usize)w * sizeof(Tap));
+		if (!rtap || !btap) return 2;
 		for (int x = 0; x < w; x++) {
-			usize i = (usize)y * w + x;
-			float *o = px + i * 4;
-			float a = o[3];
-			float c[3];
-			if (ca_on) {
-				float fx = (float)x + 0.5f, fy = (float)y + 0.5f;
-				float dx = fx - mcx, dy = fy - mcy;
-				c[0] = read3(A, w, h, mcx + dx * (1.0f - ca_k), mcy + dy * (1.0f - ca_k), 0);
-				c[1] = A[i * 3 + 1];
-				c[2] = read3(A, w, h, mcx + dx * (1.0f + ca_k), mcy + dy * (1.0f + ca_k), 2);
-			} else {
-				c[0] = A[i * 3]; c[1] = A[i * 3 + 1]; c[2] = A[i * 3 + 2];
-			}
+			float dx = (float)x + 0.5f - mcx;
+			rtap[x] = make_tap(mcx + dx * (1.0f - ca_k), w, 3);
+			btap[x] = make_tap(mcx + dx * (1.0f + ca_k), w, 3);
+		}
+	}
+	if (vig_amt > 0.0f) {
+		if (!(vx2 = (float *)scratch((usize)w * sizeof(float)))) return 2;
+		for (int x = 0; x < w; x++) { float u = ((float)x + 0.5f - mcx) * vkx; vx2[x] = u * u; }
+	}
+	if (grain_amt > 0.0f) {
+		gix = (int *)scratch((usize)w * sizeof(int));
+		gfx = (float *)scratch((usize)w * sizeof(float));
+		if (!gix || !gfx) return 2;
+		for (int x = 0; x < w; x++) {
+			float gx = (float)x * igcell, f;
+			gix[x] = (int)gx;
+			f = gx - (float)gix[x];
+			gfx[x] = f * f * (3.0f - 2.0f * f);
+		}
+		gcells = gix[w - 1] + 2;
+	}
+	/* per-band row buffers: diffusion row, two rows of grain lattice and their mix */
+	usize band_n = (usize)lw * 3 + (usize)gcells * 3;
+	float *bands = (float *)scratch((band_n + 16) * BANDS * sizeof(float));
+	if (!bands) return 2;
+
+	float v_edge = v1 * 1.4142f, v02 = v0 * v0;
+	float top[3], slope[3];
+	for (int k = 0; k < 3; k++) {
+		top[k] = lut[k][LUT_N];
+		slope[k] = (lut[k][LUT_N] - lut[k][LUT_N - 1]) * lut_scale;
+	}
+
+	/* --- pass 2 */
+#pragma omp parallel for schedule(dynamic)
+	for (int band = 0; band < BANDS; band++) {
+		float *Drow = bands + (usize)band * (band_n + 16);
+		float *g0 = Drow + lw * 3, *g1 = g0 + gcells, *gmix = g1 + gcells;
+		int g_iy = -2;
+		int y0 = (int)((long long)h * band / BANDS), y1 = (int)((long long)h * (band + 1) / BANDS);
+		for (int y = y0; y < y1; y++) {
+			float *o = px + (usize)y * w * 4;
+			const float *q = A + (usize)y * w * 3;
+			const float *rr0 = 0, *rr1 = 0, *br0 = 0, *br1 = 0;
+			float rfy = 0, bfy = 0, vy2 = 0;
 			if (D) {
-				float lx = ((float)x + 0.5f) * 0.25f, ly = ((float)y + 0.5f) * 0.25f;
-				for (int k = 0; k < 3; k++) {
-					float b = read3(D, lw, lh, lx, ly, k) * diff_amt;
-					float base = minf(c[k], 1.0f);
-					c[k] += b * (1.0f - (base > 0.0f ? base : 0.0f)); /* screen */
+				Tap t = make_tap(((float)y + 0.5f) * 0.25f, lh, 1);
+				const float *a = D + (usize)t.i0 * lw * 3, *b = D + (usize)t.i1 * lw * 3;
+				for (int i = 0; i < lw * 3; i++) Drow[i] = a[i] + (b[i] - a[i]) * t.f;
+			}
+			if (ca_on) {
+				float dy = (float)y + 0.5f - mcy;
+				Tap t = make_tap(mcy + dy * (1.0f - ca_k), h, 1);
+				rr0 = A + (usize)t.i0 * w * 3; rr1 = A + (usize)t.i1 * w * 3; rfy = t.f;
+				t = make_tap(mcy + dy * (1.0f + ca_k), h, 1);
+				br0 = A + (usize)t.i0 * w * 3 + 2; br1 = A + (usize)t.i1 * w * 3 + 2; bfy = t.f;
+			}
+			if (vig_amt > 0.0f) { float u = ((float)y + 0.5f - mcy) * vky; vy2 = u * u; }
+			if (grain_amt > 0.0f) {
+				float gy = (float)y * igcell;
+				int iy = (int)gy;
+				float fy = gy - (float)iy;
+				fy = fy * fy * (3.0f - 2.0f * fy);
+				if (iy != g_iy) {
+					if (iy == g_iy + 1) { float *t = g0; g0 = g1; g1 = t; }
+					else grain_row(g0, gcells, gseed, iy);
+					grain_row(g1, gcells, gseed, iy + 1);
+					g_iy = iy;
 				}
+				for (int i = 0; i < gcells; i++) gmix[i] = 2.0f * (g0[i] + (g1[i] - g0[i]) * fy) - 1.0f;
 			}
-			if (vig_amt > 0.0f) {
-				float ux = ((float)x + 0.5f - mcx) * vkx, uy = ((float)y + 0.5f - mcy) * vky;
-				float r = __builtin_sqrtf(ux * ux + uy * uy) / (1.0f + vround * 0.0f);
-				float v = 1.0f - vig_amt * smoothstep(v0, v1 * 1.4142f, r);
-				c[0] *= v; c[1] *= v; c[2] *= v;
-			}
-			if (sat_on) {
-				float L = luma(c[0], c[1], c[2]);
-				float s = sat;
-				if (vib != 0.0f) {
-					float mx = maxf(c[0], maxf(c[1], c[2])), mn = minf(c[0], minf(c[1], c[2]));
-					float chroma = clampf(mx - mn, 0.0f, 1.0f);
-					s *= 1.0f + vib * (1.0f - chroma);
+			for (int x = 0; x < w; x++, o += 4, q += 3) {
+				float a = o[3];
+				if (a == 0.0f) { o[0] = o[1] = o[2] = 0.0f; continue; } /* nothing to see here */
+				float r = q[0], g = q[1], b = q[2];
+				if (ca_on) {
+					Tap t = rtap[x];
+					float u0 = rr0[t.i0] + (rr0[t.i1] - rr0[t.i0]) * t.f, u1 = rr1[t.i0] + (rr1[t.i1] - rr1[t.i0]) * t.f;
+					r = u0 + (u1 - u0) * rfy;
+					t = btap[x];
+					u0 = br0[t.i0] + (br0[t.i1] - br0[t.i0]) * t.f; u1 = br1[t.i0] + (br1[t.i1] - br1[t.i0]) * t.f;
+					b = u0 + (u1 - u0) * bfy;
 				}
-				for (int k = 0; k < 3; k++) c[k] = L + (c[k] - L) * s;
-			}
-			if (lut_on) {
-				for (int k = 0; k < 3; k++) {
-					float v = c[k];
-					if (v <= 0.0f) { c[k] = lut[k][0]; continue; }
-					float li = v * lut_scale;
-					if (li >= (float)LUT_N) {
-						float slope = (lut[k][LUT_N] - lut[k][LUT_N - 1]) * lut_scale;
-						c[k] = lut[k][LUT_N] + (v - LUT_MAX) * slope;
-					} else {
-						int i0 = (int)li;
-						float f = li - (float)i0;
-						c[k] = lut[k][i0] + (lut[k][i0 + 1] - lut[k][i0]) * f;
+				if (D) { /* screen */
+					Tap t = dtap[x];
+					const float *d0 = Drow + t.i0, *d1 = Drow + t.i1;
+					if (r < 1.0f) { float v = d0[0] + (d1[0] - d0[0]) * t.f; r += r > 0.0f ? v * (1.0f - r) : v; }
+					if (g < 1.0f) { float v = d0[1] + (d1[1] - d0[1]) * t.f; g += g > 0.0f ? v * (1.0f - g) : v; }
+					if (b < 1.0f) { float v = d0[2] + (d1[2] - d0[2]) * t.f; b += b > 0.0f ? v * (1.0f - b) : v; }
+				}
+				if (vig_amt > 0.0f) {
+					float r2 = vx2[x] + vy2;
+					if (r2 > v02) {
+						float v = 1.0f - vig_amt * smoothstep(v0, v_edge, __builtin_sqrtf(r2));
+						r *= v; g *= v; b *= v;
 					}
 				}
-			}
-			if (grain_amt > 0.0f) {
-				float gx = (float)x * igcell, gy = (float)y * igcell;
-				int ix = floori(gx), iy = floori(gy);
-				float fx = gx - (float)ix, fy = gy - (float)iy;
-				fx = fx * fx * (3.0f - 2.0f * fx); fy = fy * fy * (3.0f - 2.0f * fy);
-				u32 hx = (u32)ix * 0x8da6b343u, hy = (u32)iy * 0xd8163841u;
-				float n00 = hash01(gseed ^ (hx + hy)), n10 = hash01(gseed ^ (hx + 0x8da6b343u + hy));
-				float n01 = hash01(gseed ^ (hx + hy + 0xd8163841u)), n11 = hash01(gseed ^ (hx + 0x8da6b343u + hy + 0xd8163841u));
-				float nz = (n00 + (n10 - n00) * fx) + ((n01 + (n11 - n01) * fx) - (n00 + (n10 - n00) * fx)) * fy;
-				float L = clampf(luma(c[0], c[1], c[2]), 0.0f, 1.0f);
-				float g = grain_amt * (2.0f * nz - 1.0f) * (0.25f + 3.0f * L * (1.0f - L));
-				c[0] += g; c[1] += g; c[2] += g;
-			}
-			/* Strength: mix with the original (unpremultiplied), then premultiply */
-			float ia = a > 1e-6f ? 1.0f / a : 0.0f;
-			for (int k = 0; k < 3; k++) {
-				float orig = o[k] * ia;
-				float v = orig + (c[k] - orig) * strength;
-				if (v < 0.0f) v = 0.0f;
-				o[k] = v * a;
+				if (sat_on) {
+					float L = luma(r, g, b), s = sat;
+					if (vib != 0.0f) {
+						float mx = maxf(r, maxf(g, b)), mn = minf(r, minf(g, b));
+						s *= 1.0f + vib * (1.0f - minf(mx - mn, 1.0f));
+					}
+					r = L + (r - L) * s; g = L + (g - L) * s; b = L + (b - L) * s;
+				}
+				if (lut_on) {
+					r = tone(lut[0], r, top[0], slope[0]);
+					g = tone(lut[1], g, top[1], slope[1]);
+					b = tone(lut[2], b, top[2], slope[2]);
+				}
+				if (grain_amt > 0.0f) {
+					const float *m = gmix + gix[x];
+					float L = clampf(luma(r, g, b), 0.0f, 1.0f);
+					float v = grain_amt * (m[0] + (m[1] - m[0]) * gfx[x]) * (0.25f + 3.0f * L * (1.0f - L));
+					r += v; g += v; b += v;
+				}
+				/* Strength: mix with the original (unpremultiplied), then premultiply */
+				if (strength < 1.0f) {
+					float ia = a > 1e-6f ? 1.0f / a : 0.0f, t;
+					t = o[0] * ia; r = t + (r - t) * strength;
+					t = o[1] * ia; g = t + (g - t) * strength;
+					t = o[2] * ia; b = t + (b - t) * strength;
+				}
+				o[0] = r > 0.0f ? r * a : 0.0f;
+				o[1] = g > 0.0f ? g * a : 0.0f;
+				o[2] = b > 0.0f ? b * a : 0.0f;
 			}
 		}
 	}
 	return 0;
 }
+
+PLUGIN(look_builder)

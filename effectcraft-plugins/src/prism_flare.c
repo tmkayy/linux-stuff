@@ -15,15 +15,10 @@
  * Sizes are percentages of the frame's half-diagonal, so they do not change with preview
  * resolution.
  *
- * No imports, no libc: build with
- *   clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export-dynamic \
- *         -o prism_flare.wasm prism_flare.c
+ * No imports, no libc: build with build.sh (WebAssembly) or build-native.sh.
  */
 
-typedef unsigned int u32;
-typedef unsigned long usize;
-
-#define EXPORT(n) __attribute__((export_name(#n)))
+#include "common.h"
 
 #define SL(id, name, grp, def, mn, mx, smx, dec) \
 	"{\"id\":\"" id "\",\"name\":\"" name "\",\"group\":\"" grp "\",\"type\":\"slider\",\"default\":" #def \
@@ -82,35 +77,6 @@ enum {
 	P_COUNT
 };
 
-/* ---------------------------------------------------------------- memory */
-
-extern unsigned char __heap_base;
-static u32 io_cap = 0;
-
-static u32 align16(u32 x) { return (x + 15u) & ~15u; }
-static u32 heap_start(void) { return align16((u32)(usize)&__heap_base); }
-
-static int ensure_mem(u32 end) {
-	u32 have_pages = (u32)__builtin_wasm_memory_size(0);
-	u32 need_pages = (end + 65535u) / 65536u;
-	if (need_pages <= have_pages) return 1;
-	return __builtin_wasm_memory_grow(0, need_pages - have_pages) != (usize)-1;
-}
-
-EXPORT(ec_alloc) int ec_alloc(int bytes) {
-	u32 base = heap_start();
-	u32 b = bytes > 0 ? align16((u32)bytes) : 16u;
-	if (b > io_cap) {
-		if (!ensure_mem(base + b)) return 0;
-		io_cap = b;
-	}
-	return (int)base;
-}
-
-EXPORT(ec_api_version) int ec_api_version(void) { return 1; }
-EXPORT(ec_manifest_ptr) int ec_manifest_ptr(void) { return (int)(usize)MANIFEST; }
-EXPORT(ec_manifest_len) int ec_manifest_len(void) { return (int)(sizeof(MANIFEST) - 1); }
-
 /* ---------------------------------------------------------------- math */
 
 #define PI 3.14159265358979f
@@ -163,6 +129,7 @@ static float hash01(u32 x) {
 #define RAY_LUT 2048
 #define MAX_GHOSTS 24
 #define MAX_SIDES 8
+#define CUT 2e-5f
 
 typedef struct {
 	float x, y;      /* centre */
@@ -188,6 +155,15 @@ static float vnoise(float t, u32 seed) {
 	return a + (b - a) * f;
 }
 
+/* the pixels of a row whose centres are within sqrt(r2) of cx, on a row dy2 = dy * dy away */
+static int row_span(float r2, float dy2, float cx, int w, int *x0, int *x1) {
+	if (r2 <= dy2) return 0;
+	float half = sqrtf_(r2 - dy2);
+	*x0 = (int)clampf(cx - half - 1.0f, 0.0f, (float)w);
+	*x1 = (int)clampf(cx + half + 1.0f, 0.0f, (float)w);
+	return *x0 < *x1;
+}
+
 /* a pleasant hue for ghost colours: cosine palette */
 static void palette(float h, float out[3]) {
 	out[0] = 0.5f + 0.5f * cosf_(TAU * (h + 0.00f));
@@ -195,14 +171,8 @@ static void palette(float h, float out[3]) {
 	out[2] = 0.5f + 0.5f * cosf_(TAU * (h + 0.67f));
 }
 
-EXPORT(ec_render)
-int ec_render(int pixels, int width, int height, int params, int nparams, double time, double scale) {
+static int render(float *px, int w, int h, const double *p, double time, double scale) {
 	(void)scale;
-	if (nparams < P_COUNT) return 1;
-	if (width <= 0 || height <= 0) return 0;
-	const double *p = (const double *)(usize)params;
-	float *px = (float *)(usize)pixels;
-	int w = width, h = height;
 
 	float hd = sqrtf_((float)w * w + (float)h * h) * 0.5f;
 	float unit = hd * 0.01f * (float)(p[P_SCALE] / 100.0); /* 1% of half-diagonal, scaled */
@@ -328,111 +298,150 @@ int ec_render(int pixels, int width, int height, int params, int nparams, double
 	int has_str = str_amt > 0.0f, has_halo = halo_amt > 0.0f && halo_r > 0.0f;
 	float soft_e = 1.0f - gsoft;  /* inner edge of the ghost falloff */
 
-	for (int y = 0; y < h; y++) {
-		float dy = (float)y + 0.5f - sy;
-		for (int x = 0; x < w; x++) {
-			float dx = (float)x + 0.5f - sx;
-			float d2 = dx * dx + dy * dy;
-			float f[3] = {0.0f, 0.0f, 0.0f};
+	/* contributions below CUT are far under what an 8-bit image can show: skip them */
+	float core_cut = has_core ? sqrtf_(core_amt / CUT) : 0.0f;       /* d2 * core_is2 beyond this */
+	float str_cut = has_str ? sqrtf_(str_amt / CUT) : 0.0f;          /* v * v * str_it2 beyond this */
+	float core_d2 = core_cut * core_s * core_s;
+	float core_col[3], halo_col[3];
+	for (int c = 0; c < 3; c++) { core_col[c] = 0.5f + 0.5f * tint[c]; halo_col[c] = halo_amt * (0.6f + 0.4f * tint[c]); }
 
-			/* glow + core */
+	usize fn = (usize)w * 3 + 16;
+	scratch_reset();
+	float *rows = (float *)scratch(fn * BANDS * sizeof(float));
+	if (!rows) return 2;
+
+#pragma omp parallel for schedule(dynamic)
+	for (int band = 0; band < BANDS; band++) {
+		float *f = rows + fn * band; /* the flare's light for one row */
+		int yend = (int)((long long)h * (band + 1) / BANDS);
+		for (int y = (int)((long long)h * band / BANDS); y < yend; y++) {
+			float dy = (float)y + 0.5f - sy, dy2 = dy * dy;
+			int x0, x1;
+
+			/* glow */
 			if (has_glow) {
-				float g = glow_amt / (1.0f + d2 * glow_is2);
-				f[0] += g * tint[0]; f[1] += g * tint[1]; f[2] += g * tint[2];
-			}
-			if (has_core) {
-				float q = 1.0f / (1.0f + d2 * core_is2);
-				float g = core_amt * q * q;
-				/* core is whiter than the tint */
-				f[0] += g * (0.5f + 0.5f * tint[0]); f[1] += g * (0.5f + 0.5f * tint[1]); f[2] += g * (0.5f + 0.5f * tint[2]);
-			}
+				float k = 1.0f + dy2 * glow_is2, dx = 0.5f - sx, *q = f;
+				for (int x = 0; x < w; x++, q += 3) {
+					float d = dx + (float)x;
+					float g = glow_amt / (k + d * d * glow_is2);
+					q[0] = g * tint[0]; q[1] = g * tint[1]; q[2] = g * tint[2];
+				}
+			} else for (int i = 0; i < w * 3; i++) f[i] = 0.0f;
 
-			float d = 0.0f;
-			if (has_rays || has_halo) d = sqrtf_(d2);
+			/* core */
+			if (has_core && row_span(core_d2, dy2, sx, w, &x0, &x1))
+				for (int x = x0; x < x1; x++) {
+					float dx = (float)x + 0.5f - sx;
+					float q = 1.0f / (1.0f + (dx * dx + dy2) * core_is2), g = core_amt * q * q;
+					f[x * 3] += g * core_col[0]; f[x * 3 + 1] += g * core_col[1]; f[x * 3 + 2] += g * core_col[2];
+				}
 
 			/* rays */
-			if (has_rays) {
-				float th = atan2f_(dy, dx);
-				float u = (th < 0.0f ? th + TAU : th) * (RAY_LUT / TAU);
-				int i0 = (int)u;
-				if (i0 >= RAY_LUT) i0 = RAY_LUT - 1;
-				float fr = u - (float)i0;
-				float amp = ray_amp[i0] + (ray_amp[i0 + 1] - ray_amp[i0]) * fr;
-				if (amp > 0.0f) {
-					float len = maxf(ray_len[i0], ray_len[i0 + 1]) * ray_l;
-					float xr = d / len;
-					if (xr < 1.0f) {
-						float t = 1.0f - xr;
-						float g = ray_amt * amp * t * t / (1.0f + 4.0f * xr);
-						f[0] += g * tint[0]; f[1] += g * tint[1]; f[2] += g * tint[2];
-					}
+			if (has_rays && row_span(ray_l * ray_l, dy2, sx, w, &x0, &x1))
+				for (int x = x0; x < x1; x++) {
+					float dx = (float)x + 0.5f - sx;
+					float th = atan2f_(dy, dx);
+					float u = (th < 0.0f ? th + TAU : th) * (RAY_LUT / TAU);
+					int i0 = (int)u;
+					if (i0 >= RAY_LUT) i0 = RAY_LUT - 1;
+					float amp = ray_amp[i0] + (ray_amp[i0 + 1] - ray_amp[i0]) * (u - (float)i0);
+					if (amp <= 0.0f) continue;
+					float xr = sqrtf_(dx * dx + dy2) / (maxf(ray_len[i0], ray_len[i0 + 1]) * ray_l);
+					if (xr >= 1.0f) continue;
+					float t = 1.0f - xr;
+					float g = ray_amt * amp * t * t / (1.0f + 4.0f * xr);
+					f[x * 3] += g * tint[0]; f[x * 3 + 1] += g * tint[1]; f[x * 3 + 2] += g * tint[2];
+				}
+
+			/* streak: only near the line v = 0 */
+			if (has_str) {
+				float vr = sqrtf_(str_cut) * str_t, vy = dy * cr; /* |v| < vr, v = vy - dx * sr */
+				x0 = 0; x1 = w;
+				if (absf(sr) > 1e-4f) {
+					float a = sx - 0.5f + (vy - vr) / sr, b = sx - 0.5f + (vy + vr) / sr;
+					x0 = (int)clampf(minf(a, b) - 1.0f, 0.0f, (float)w);
+					x1 = (int)clampf(maxf(a, b) + 2.0f, 0.0f, (float)w);
+				} else if (absf(vy) > vr + (float)w * 1e-4f) x1 = 0;
+				for (int x = x0; x < x1; x++) {
+					float dx = (float)x + 0.5f - sx;
+					float u = dx * cr + dy * sr, v = -dx * sr + dy * cr;
+					float qv = 1.0f / (1.0f + v * v * str_it2);
+					float g = str_amt * qv * qv / (1.0f + u * u * str_il2);
+					f[x * 3] += g * str_col[0]; f[x * 3 + 1] += g * str_col[1]; f[x * 3 + 2] += g * str_col[2];
 				}
 			}
 
-			/* streak */
-			if (has_str) {
-				float u = dx * cr + dy * sr, v = -dx * sr + dy * cr;
-				float qv = 1.0f / (1.0f + v * v * str_it2);
-				float qu = 1.0f / (1.0f + u * u * str_il2);
-				float g = str_amt * qv * qv * qu;
-				f[0] += g * str_col[0]; f[1] += g * str_col[1]; f[2] += g * str_col[2];
-			}
-
 			/* halo */
-			if (has_halo && d < halo_out && d > halo_in) {
-				for (int c = 0; c < 3; c++) {
-					float t = (d - halo_rc[c]) * halo_iw;
-					float q = 1.0f - t * t;
-					if (q > 0.0f) f[c] += halo_amt * q * q * (0.6f + 0.4f * tint[c]);
+			if (has_halo && row_span(halo_out * halo_out, dy2, sx, w, &x0, &x1)) {
+				float in2 = halo_in > 0.0f ? halo_in * halo_in : 0.0f;
+				for (int x = x0; x < x1; x++) {
+					float dx = (float)x + 0.5f - sx, d2 = dx * dx + dy2;
+					if (d2 < in2) continue;
+					float d = sqrtf_(d2);
+					for (int c = 0; c < 3; c++) {
+						float t = (d - halo_rc[c]) * halo_iw;
+						float q = 1.0f - t * t;
+						if (q > 0.0f) f[x * 3 + c] += q * q * halo_col[c];
+					}
 				}
 			}
 
 			/* ghosts */
 			for (int i = 0; i < ngh; i++) {
 				const Ghost *g = &ghosts[i];
-				float gx = (float)x + 0.5f - g->x, gy = (float)y + 0.5f - g->y;
-				if (gx > g->bbox || gx < -g->bbox || gy > g->bbox || gy < -g->bbox) continue;
+				float gy = (float)y + 0.5f - g->y;
+				if (gy > g->bbox || gy < -g->bbox) continue;
+				if (!row_span(g->bbox * g->bbox, 0.0f, g->x, w, &x0, &x1)) continue;
+				float k = gh_amt * g->bright;
 				for (int c = 0; c < 3; c++) {
-					float off = g->shift * (float)(c - 1);
-					float qx = (gx - aux * off) * g->inv_size, qy = (gy - auy * off) * g->inv_size;
-					float r;
-					if (sides) {
-						r = 0.0f;
-						for (int s = 0; s < sides; s++) r = maxf(r, qx * gnx[s] + qy * gny[s]);
-					} else r = sqrtf_(qx * qx + qy * qy);
-					if (r >= 1.0f) continue;
-					float e = 1.0f - smoothstep(soft_e, 1.0f, r);
-					float rim = 0.55f + 0.45f * r * r; /* real ghosts are brighter at the rim */
-					f[c] += gh_amt * g->bright * e * rim * g->col[c];
+					float off = g->shift * (float)(c - 1), kc = k * g->col[c];
+					float qy = (gy - auy * off) * g->inv_size, ox = g->x + aux * off;
+					float ny[MAX_SIDES];
+					for (int s = 0; s < sides; s++) ny[s] = qy * gny[s];
+					for (int x = x0; x < x1; x++) {
+						float qx = ((float)x + 0.5f - ox) * g->inv_size, r = 0.0f;
+						if (sides) {
+							for (int s = 0; s < sides; s++) {
+								float e = qx * gnx[s] + ny[s];
+								if (e > r) { r = e; if (r >= 1.0f) break; }
+							}
+						} else r = sqrtf_(qx * qx + qy * qy);
+						if (r >= 1.0f) continue;
+						float e = r > soft_e ? 1.0f - smoothstep(soft_e, 1.0f, r) : 1.0f;
+						f[x * 3 + c] += kc * e * (0.55f + 0.45f * r * r); /* brighter at the rim */
+					}
 				}
 			}
 
-			float *o = px + ((usize)y * w + x) * 4;
-			float fm = minf(maxf(f[0], maxf(f[1], f[2])), 1.0f);
-			switch (mode) {
-			default:
-			case 0: /* add */
-				o[0] += f[0]; o[1] += f[1]; o[2] += f[2];
-				o[3] = o[3] + (1.0f - o[3]) * fm;
-				break;
-			case 1: { /* screen */
+			/* onto the layer */
+			float *o = px + (usize)y * w * 4;
+			const float *q = f;
+			for (int x = 0; x < w; x++, o += 4, q += 3) {
 				float a = o[3];
-				float a2 = a + (1.0f - a) * fm;
-				for (int c = 0; c < 3; c++) {
-					float fc = minf(f[c], 1.0f);
-					o[c] = o[c] + fc - o[c] * fc;
+				switch (mode) {
+				default:
+				case 0: /* add */
+					o[0] += q[0]; o[1] += q[1]; o[2] += q[2];
+					if (a != 1.0f) o[3] = a + (1.0f - a) * minf(maxf(q[0], maxf(q[1], q[2])), 1.0f);
+					break;
+				case 1: /* screen */
+					for (int c = 0; c < 3; c++) {
+						float fc = minf(q[c], 1.0f);
+						o[c] = o[c] + fc - o[c] * fc;
+					}
+					if (a != 1.0f) o[3] = a + (1.0f - a) * minf(maxf(q[0], maxf(q[1], q[2])), 1.0f);
+					break;
+				case 2: /* on black */
+					o[0] = q[0]; o[1] = q[1]; o[2] = q[2]; o[3] = 1.0f;
+					break;
+				case 3: /* flare only */
+					o[0] = q[0]; o[1] = q[1]; o[2] = q[2]; o[3] = minf(maxf(q[0], maxf(q[1], q[2])), 1.0f);
+					break;
 				}
-				o[3] = a2;
-				break;
-			}
-			case 2: /* on black */
-				o[0] = f[0]; o[1] = f[1]; o[2] = f[2]; o[3] = 1.0f;
-				break;
-			case 3: /* flare only */
-				o[0] = f[0]; o[1] = f[1]; o[2] = f[2]; o[3] = fm;
-				break;
 			}
 		}
 	}
 	return 0;
 }
+
+PLUGIN(prism_flare)

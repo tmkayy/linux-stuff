@@ -12,14 +12,10 @@
  *      blue a tighter falloff.
  *   4. Colour the glow (Saturation, Tint) and blend it onto the layer (Add, Screen, Glow Only).
  *
- * No imports, no libc: build with
- *   clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export-dynamic -o radiant_glow.wasm radiant_glow.c
+ * No imports, no libc: build with build.sh (WebAssembly) or build-native.sh.
  */
 
-typedef unsigned int u32;
-typedef unsigned long usize;
-
-#define EXPORT(n) __attribute__((export_name(#n)))
+#include "common.h"
 
 static const char MANIFEST[] =
 	"{"
@@ -51,46 +47,6 @@ enum {
 };
 
 #define MAX_LEVELS 16
-
-/* ---------------------------------------------------------------- memory */
-
-extern unsigned char __heap_base;
-static u32 io_cap = 0; /* bytes reserved for the host's params + pixels buffer */
-static u32 sp = 0;     /* scratch bump pointer */
-
-static u32 align16(u32 x) { return (x + 15u) & ~15u; }
-static u32 heap_start(void) { return align16((u32)(usize)&__heap_base); }
-
-static int ensure_mem(u32 end) {
-	u32 have_pages = (u32)__builtin_wasm_memory_size(0);
-	u32 need_pages = (end + 65535u) / 65536u;
-	if (need_pages <= have_pages) return 1;
-	return __builtin_wasm_memory_grow(0, need_pages - have_pages) != (usize)-1;
-}
-
-EXPORT(ec_alloc) int ec_alloc(int bytes) {
-	u32 base = heap_start();
-	u32 b = bytes > 0 ? align16((u32)bytes) : 16u;
-	if (b > io_cap) {
-		if (!ensure_mem(base + b)) return 0;
-		io_cap = b;
-	}
-	return (int)base;
-}
-
-static void scratch_reset(void) { sp = align16(heap_start() + io_cap); }
-
-static void *scratch(u32 bytes) {
-	u32 p = sp;
-	u32 end = p + align16(bytes);
-	if (end < p || end > 0x40000000u || !ensure_mem(end)) return 0;
-	sp = end;
-	return (void *)(usize)p;
-}
-
-EXPORT(ec_api_version) int ec_api_version(void) { return 1; }
-EXPORT(ec_manifest_ptr) int ec_manifest_ptr(void) { return (int)(usize)MANIFEST; }
-EXPORT(ec_manifest_len) int ec_manifest_len(void) { return (int)(sizeof(MANIFEST) - 1); }
 
 /* ---------------------------------------------------------------- math */
 
@@ -134,27 +90,39 @@ typedef struct { int w, h; float *d; } Level;
 /* 2x2 average of `src` (w x h) into `dst` (ceil(w/2) x ceil(h/2)), with an optional threshold. */
 static void downsample(const float *src, int w, int h, Level *dst, int thr_on, float t0, float t1) {
 	int dw = dst->w, dh = dst->h;
-	for (int y = 0; y < dh; y++) {
-		int ya = 2 * y, yb = 2 * y + 1 < h ? 2 * y + 1 : h - 1;
-		float *o = dst->d + (usize)y * dw * 4;
-		for (int x = 0; x < dw; x++) {
-			int xa = 2 * x, xb = 2 * x + 1 < w ? 2 * x + 1 : w - 1;
-			const float *p[4] = {
-				src + ((usize)ya * w + xa) * 4, src + ((usize)ya * w + xb) * 4,
-				src + ((usize)yb * w + xa) * 4, src + ((usize)yb * w + xb) * 4,
-			};
-			float acc[4] = {0, 0, 0, 0};
-			for (int i = 0; i < 4; i++) {
-				float k = 0.25f;
-				if (thr_on) {
-					float l = 0.2126f * p[i][0] + 0.7152f * p[i][1] + 0.0722f * p[i][2];
-					k *= smoothstep(t0, t1, l);
-				}
-				acc[0] += p[i][0] * k; acc[1] += p[i][1] * k;
-				acc[2] += p[i][2] * k; acc[3] += p[i][3] * k;
+	if (!thr_on) {
+#pragma omp parallel for schedule(static)
+		for (int y = 0; y < dh; y++) {
+			const float *ra = src + (usize)(2 * y) * w * 4;
+			const float *rb = 2 * y + 1 < h ? ra + (usize)w * 4 : ra;
+			float *o = dst->d + (usize)y * dw * 4;
+			for (int x = 0; x < dw; x++, o += 4, ra += 8, rb += 8) {
+				int n = 2 * x + 1 < w ? 4 : 0;
+				o[0] = (ra[0] + ra[n] + rb[0] + rb[n]) * 0.25f;
+				o[1] = (ra[1] + ra[n + 1] + rb[1] + rb[n + 1]) * 0.25f;
+				o[2] = (ra[2] + ra[n + 2] + rb[2] + rb[n + 2]) * 0.25f;
+				o[3] = (ra[3] + ra[n + 3] + rb[3] + rb[n + 3]) * 0.25f;
 			}
-			o[x * 4 + 0] = acc[0]; o[x * 4 + 1] = acc[1];
-			o[x * 4 + 2] = acc[2]; o[x * 4 + 3] = acc[3];
+		}
+		return;
+	}
+#pragma omp parallel for schedule(static)
+	for (int y = 0; y < dh; y++) {
+		const float *ra = src + (usize)(2 * y) * w * 4;
+		const float *rb = 2 * y + 1 < h ? ra + (usize)w * 4 : ra;
+		float *o = dst->d + (usize)y * dw * 4;
+		for (int x = 0; x < dw; x++, o += 4, ra += 8, rb += 8) {
+			int n = 2 * x + 1 < w ? 4 : 0;
+			const float *q[4] = {ra, ra + n, rb, rb + n};
+			float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+			for (int i = 0; i < 4; i++) {
+				const float *c = q[i];
+				float l = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+				if (l < t0) continue; /* below the threshold */
+				float k = l >= t1 ? 0.25f : 0.25f * smoothstep(t0, t1, l);
+				s0 += c[0] * k; s1 += c[1] * k; s2 += c[2] * k; s3 += c[3] * k;
+			}
+			o[0] = s0; o[1] = s1; o[2] = s2; o[3] = s3;
 		}
 	}
 }
@@ -163,31 +131,38 @@ static void downsample(const float *src, int w, int h, Level *dst, int thr_on, f
 static void blur121(Level *l, float *tmp) {
 	int w = l->w, h = l->h;
 	float *d = l->d;
+#pragma omp parallel for schedule(static)
 	for (int y = 0; y < h; y++) {
 		const float *r = d + (usize)y * w * 4;
 		float *o = tmp + (usize)y * w * 4;
-		for (int x = 0; x < w; x++) {
-			int xl = x > 0 ? x - 1 : 0, xr = x + 1 < w ? x + 1 : w - 1;
-			for (int c = 0; c < 4; c++)
-				o[x * 4 + c] = 0.25f * r[xl * 4 + c] + 0.5f * r[x * 4 + c] + 0.25f * r[xr * 4 + c];
+		int last = (w - 1) * 4;
+		for (int c = 0; c < 4; c++) {
+			int n = w > 1 ? 4 : 0;
+			o[c] = 0.25f * (r[c] + r[n + c]) + 0.5f * r[c];
+			o[last + c] = 0.25f * (r[last - n + c] + r[last + c]) + 0.5f * r[last + c];
 		}
+		for (int i = 4; i < last; i++) o[i] = 0.25f * (r[i - 4] + r[i + 4]) + 0.5f * r[i];
 	}
+#pragma omp parallel for schedule(static)
 	for (int y = 0; y < h; y++) {
 		int yu = y > 0 ? y - 1 : 0, yd = y + 1 < h ? y + 1 : h - 1;
-		const float *a = tmp + (usize)yu * w * 4, *b = tmp + (usize)y * w * 4, *c2 = tmp + (usize)yd * w * 4;
+		const float *a = tmp + (usize)yu * w * 4, *b = tmp + (usize)y * w * 4, *c = tmp + (usize)yd * w * 4;
 		float *o = d + (usize)y * w * 4;
-		for (int i = 0; i < w * 4; i++) o[i] = 0.25f * a[i] + 0.5f * b[i] + 0.25f * c2[i];
+		for (int i = 0; i < w * 4; i++) o[i] = 0.25f * (a[i] + c[i]) + 0.5f * b[i];
 	}
 }
 
 /* Bilinear lookup tables for sampling a half-resolution level at full-resolution pixel centres. */
 typedef struct { int *i0, *i1; float *t; } Axis;
 
-static int make_axis(Axis *a, int n_full, int n_half) {
-	a->i0 = (int *)scratch((u32)n_full * 4u);
-	a->i1 = (int *)scratch((u32)n_full * 4u);
-	a->t = (float *)scratch((u32)n_full * 4u);
-	if (!a->i0 || !a->i1 || !a->t) return 0;
+static int alloc_axis(Axis *a, int n) {
+	a->i0 = (int *)scratch((usize)n * 4u);
+	a->i1 = (int *)scratch((usize)n * 4u);
+	a->t = (float *)scratch((usize)n * 4u);
+	return a->i0 && a->i1 && a->t;
+}
+
+static void fill_axis(Axis *a, int n_full, int n_half) {
 	for (int x = 0; x < n_full; x++) {
 		float f = 0.5f * (float)x - 0.25f; /* (x + 0.5) / 2 - 0.5 */
 		int i = floori(f);
@@ -196,31 +171,20 @@ static int make_axis(Axis *a, int n_full, int n_half) {
 		int i1 = i + 1 < 0 ? 0 : (i + 1 >= n_half ? n_half - 1 : i + 1);
 		a->i0[x] = i0; a->i1[x] = i1; a->t[x] = t;
 	}
-	return 1;
 }
 
-static inline void sample(const Level *src, const Axis *ax, const Axis *ay, int x, int y, float out[4]) {
-	const float *r0 = src->d + (usize)ay->i0[y] * src->w * 4;
-	const float *r1 = src->d + (usize)ay->i1[y] * src->w * 4;
-	int a = ax->i0[x] * 4, b = ax->i1[x] * 4;
-	float tx = ax->t[x], ty = ay->t[y];
-	for (int c = 0; c < 4; c++) {
-		float top = r0[a + c] + (r0[b + c] - r0[a + c]) * tx;
-		float bot = r1[a + c] + (r1[b + c] - r1[a + c]) * tx;
-		out[c] = top + (bot - top) * ty;
-	}
+/* one row of `src` at the height of full-resolution row y, still at src's width */
+static inline void mix_row(const Level *src, const Axis *ay, int y, float *out) {
+	const float *a = src->d + (usize)ay->i0[y] * src->w * 4;
+	const float *b = src->d + (usize)ay->i1[y] * src->w * 4;
+	float t = ay->t[y];
+	for (int i = 0; i < src->w * 4; i++) out[i] = a[i] + (b[i] - a[i]) * t;
 }
 
 /* ---------------------------------------------------------------- render */
 
-EXPORT(ec_render)
-int ec_render(int pixels, int width, int height, int params, int nparams, double time, double scale) {
+static int render(float *px, int w, int h, const double *p, double time, double scale) {
 	(void)time;
-	if (nparams < P_COUNT) return 1;
-	if (width <= 0 || height <= 0) return 0;
-	const double *p = (const double *)(usize)params;
-	float *px = (float *)(usize)pixels;
-	int w = width, h = height;
 	usize n = (usize)w * h;
 
 	double R = p[P_RADIUS] * (scale > 0.0 ? scale : 1.0);
@@ -274,10 +238,10 @@ int ec_render(int pixels, int width, int height, int params, int nparams, double
 	for (int k = 1; k <= L; k++) {
 		lw = (lw + 1) / 2; lh = (lh + 1) / 2;
 		lev[k].w = lw; lev[k].h = lh;
-		lev[k].d = (float *)scratch((u32)lw * (u32)lh * 16u);
+		lev[k].d = (float *)scratch((usize)lw * lh * 16u);
 		if (!lev[k].d) return 2;
 	}
-	float *tmp = (float *)scratch((u32)lev[1].w * (u32)lev[1].h * 16u);
+	float *tmp = (float *)scratch((usize)lev[1].w * lev[1].h * 16u);
 	if (!tmp) return 2;
 
 	downsample(px, w, h, &lev[1], thr > 0.0f, thr - soft, thr + soft);
@@ -296,61 +260,87 @@ int ec_render(int pixels, int width, int height, int params, int nparams, double
 			q[0] *= wts[L][0]; q[1] *= wts[L][1]; q[2] *= wts[L][2]; q[3] *= wts[L][1];
 		}
 	}
+	/* one row buffer per band, wide enough for level 1 */
+	usize rn = (usize)lev[1].w * 4 + 16;
+	float *rows = (float *)scratch(rn * BANDS * sizeof(float));
+	if (!rows) return 2;
+	/* the axis tables are largest for the full frame: allocate once, refill per level */
+	Axis ax, ay;
+	if (!alloc_axis(&ax, w) || !alloc_axis(&ay, h)) return 2;
+
 	for (int k = L - 1; k >= 1; k--) {
-		u32 mark = sp;
-		Axis ax, ay;
-		if (!make_axis(&ax, lev[k].w, lev[k + 1].w) || !make_axis(&ay, lev[k].h, lev[k + 1].h)) return 2;
+		int kw = lev[k].w, kh = lev[k].h;
+		fill_axis(&ax, kw, lev[k + 1].w);
+		fill_axis(&ay, kh, lev[k + 1].h);
 		float wr = wts[k][0], wg = wts[k][1], wb = wts[k][2];
-		for (int y = 0; y < lev[k].h; y++) {
-			float *row = lev[k].d + (usize)y * lev[k].w * 4;
-			for (int x = 0; x < lev[k].w; x++) {
-				float s[4];
-				sample(&lev[k + 1], &ax, &ay, x, y, s);
-				float *q = row + x * 4;
-				q[0] = q[0] * wr + s[0]; q[1] = q[1] * wg + s[1];
-				q[2] = q[2] * wb + s[2]; q[3] = q[3] * wg + s[3];
+#pragma omp parallel for schedule(static)
+		for (int band = 0; band < BANDS; band++) {
+			float *m = rows + rn * band;
+			int y1 = (int)((long long)kh * (band + 1) / BANDS);
+			for (int y = (int)((long long)kh * band / BANDS); y < y1; y++) {
+				float *q = lev[k].d + (usize)y * kw * 4;
+				mix_row(&lev[k + 1], &ay, y, m);
+				for (int x = 0; x < kw; x++, q += 4) {
+					const float *a = m + ax.i0[x] * 4, *b = m + ax.i1[x] * 4;
+					float t = ax.t[x];
+					q[0] = q[0] * wr + a[0] + (b[0] - a[0]) * t;
+					q[1] = q[1] * wg + a[1] + (b[1] - a[1]) * t;
+					q[2] = q[2] * wb + a[2] + (b[2] - a[2]) * t;
+					q[3] = q[3] * wg + a[3] + (b[3] - a[3]) * t;
+				}
 			}
 		}
-		sp = mark;
 	}
 
 	/* Upsample the combined glow to full resolution, colour it and blend it onto the layer. */
-	Axis ax, ay;
-	if (!make_axis(&ax, w, lev[1].w) || !make_axis(&ay, h, lev[1].h)) return 2;
-	for (int y = 0; y < h; y++) {
-		float *row = px + (usize)y * w * 4;
-		for (int x = 0; x < w; x++) {
-			float gl[4];
-			sample(&lev[1], &ax, &ay, x, y, gl);
-			float r = maxf(gl[0], 0.0f) * intensity, gg = maxf(gl[1], 0.0f) * intensity, b = maxf(gl[2], 0.0f) * intensity;
-			float lum = 0.2126f * r + 0.7152f * gg + 0.0722f * b;
-			if (sat != 1.0f) {
-				r = maxf(lum + (r - lum) * sat, 0.0f);
-				gg = maxf(lum + (gg - lum) * sat, 0.0f);
-				b = maxf(lum + (b - lum) * sat, 0.0f);
-			}
-			if (tint_on && tint_mix > 0.0f) {
-				r += (lum * tint[0] - r) * tint_mix;
-				gg += (lum * tint[1] - gg) * tint_mix;
-				b += (lum * tint[2] - b) * tint_mix;
-			}
-			float gmax = minf(maxf(r, maxf(gg, b)), 1.0f);
-			float *q = row + x * 4;
-			float a = q[3];
-			if (blend == 0) { /* Add */
-				q[0] += r; q[1] += gg; q[2] += b;
-				q[3] = a + (1.0f - a) * gmax;
-			} else if (blend == 1) { /* Screen (on 0-1 glow values) */
-				float sr = minf(r, 1.0f), sg = minf(gg, 1.0f), sb = minf(b, 1.0f);
-				q[0] = q[0] + sr - q[0] * sr;
-				q[1] = q[1] + sg - q[1] * sg;
-				q[2] = q[2] + sb - q[2] * sb;
-				q[3] = a + (1.0f - a) * gmax;
-			} else { /* Glow Only */
-				q[0] = r; q[1] = gg; q[2] = b;
-				q[3] = gmax;
+	fill_axis(&ax, w, lev[1].w);
+	fill_axis(&ay, h, lev[1].h);
+	int tinted = tint_on && tint_mix > 0.0f;
+#pragma omp parallel for schedule(static)
+	for (int band = 0; band < BANDS; band++) {
+		float *m = rows + rn * band;
+		int y1 = (int)((long long)h * (band + 1) / BANDS);
+		for (int y = (int)((long long)h * band / BANDS); y < y1; y++) {
+			float *q = px + (usize)y * w * 4;
+			mix_row(&lev[1], &ay, y, m);
+			for (int i = 0; i < lev[1].w * 4; i++) m[i] = m[i] > 0.0f ? m[i] * intensity : 0.0f;
+			for (int x = 0; x < w; x++, q += 4) {
+				const float *c0 = m + ax.i0[x] * 4, *c1 = m + ax.i1[x] * 4;
+				float t = ax.t[x];
+				float r = c0[0] + (c1[0] - c0[0]) * t;
+				float g = c0[1] + (c1[1] - c0[1]) * t;
+				float b = c0[2] + (c1[2] - c0[2]) * t;
+				if (sat != 1.0f || tinted) {
+					float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+					if (sat != 1.0f) {
+						r = maxf(lum + (r - lum) * sat, 0.0f);
+						g = maxf(lum + (g - lum) * sat, 0.0f);
+						b = maxf(lum + (b - lum) * sat, 0.0f);
+					}
+					if (tinted) {
+						r += (lum * tint[0] - r) * tint_mix;
+						g += (lum * tint[1] - g) * tint_mix;
+						b += (lum * tint[2] - b) * tint_mix;
+					}
+				}
+				float a = q[3];
+				if (blend == 0) { /* Add */
+					q[0] += r; q[1] += g; q[2] += b;
+					if (a != 1.0f) q[3] = a + (1.0f - a) * minf(maxf(r, maxf(g, b)), 1.0f);
+				} else if (blend == 1) { /* Screen (on 0-1 glow values) */
+					float sr = minf(r, 1.0f), sg = minf(g, 1.0f), sb = minf(b, 1.0f);
+					q[0] += sr - q[0] * sr;
+					q[1] += sg - q[1] * sg;
+					q[2] += sb - q[2] * sb;
+					if (a != 1.0f) q[3] = a + (1.0f - a) * maxf(sr, maxf(sg, sb));
+				} else { /* Glow Only */
+					q[0] = r; q[1] = g; q[2] = b;
+					q[3] = minf(maxf(r, maxf(g, b)), 1.0f);
+				}
 			}
 		}
 	}
 	return 0;
 }
+
+PLUGIN(radiant_glow)
